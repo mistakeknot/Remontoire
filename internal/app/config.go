@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/mistakeknot/Remontoire/internal/domain"
 	"github.com/mistakeknot/Remontoire/internal/harness"
@@ -193,8 +194,8 @@ func (c Config) validateT3() error {
 	if !cleanBinary(c.T3Binary) {
 		return fmt.Errorf("t3_binary is invalid")
 	}
-	if c.T3BaseDir != "" && (!filepath.IsAbs(c.T3BaseDir) || filepath.Clean(c.T3BaseDir) != c.T3BaseDir) {
-		return fmt.Errorf("t3_base_dir must be a clean absolute path")
+	if c.T3BaseDir != "" && (!filepath.IsAbs(c.T3BaseDir) || filepath.Clean(c.T3BaseDir) != c.T3BaseDir || strings.IndexFunc(c.T3BaseDir, unicode.IsControl) >= 0) {
+		return fmt.Errorf("t3_base_dir must be a clean absolute path without control characters")
 	}
 	// The other side must not come from the vendor that T3 is relaying to,
 	// whether the provider id or the model name says so.
