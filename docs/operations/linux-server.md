@@ -71,8 +71,16 @@ Know these limits before selecting it (T3 CLI 0.1.17):
 
 - The thread runs in the root folder of the T3 project that contains the
   requested directory, not in that directory. Review requests `project_dir`,
-  because the material travels in the prompt. The CLI has no sandbox, approval or
-  tool flags, so judgment and review are asked, not forced, to stay read-only.
+  because the material does not depend on the worktree. The CLI has no sandbox,
+  approval or tool flags, so judgment and review are asked, not forced, to stay
+  read-only.
+- T3 rejects a message over 120,000 characters. When the prompt would exceed
+  100,000 bytes, the sanitized observation or review material is written to a
+  `0600` `.remontoire-t3-*.json` file in the cycle directory, and the prompt
+  names the file with its size and SHA-256. The file is removed when the CLI
+  returns. The thread must be allowed to read it, outside its project root. A
+  killed Remontoire process can leave the file behind, and a thread still running
+  after the CLI returns can no longer read it.
 - `t3` does not execute. It cannot be confined to an isolated worktree, so it is
   not registered as an executor and its execution call always fails.
 - Interrupting Remontoire stops the waiting CLI, not the T3 thread. Stop the

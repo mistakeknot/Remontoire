@@ -1,7 +1,10 @@
 package harness
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +26,15 @@ const T3TransportNative = "t3-native"
 // t3ReadOnlyNotice asks a judging or reviewing agent not to write. It is a
 // request, not a boundary: `t3 thread start` has no sandbox or tool flags.
 const t3ReadOnlyNotice = "This is a read-only task. Do not modify any file, repository, tracker or service.\n\n"
+
+// T3 rejects a message longer than t3HardMessageLimitBytes characters, counted
+// in UTF-16 code units. Valid UTF-8 never has fewer bytes than that, so
+// bounding bytes bounds the count. A message above t3MaxInlineMessageBytes has
+// its data staged in a file instead.
+const (
+	t3MaxInlineMessageBytes = 100000
+	t3HardMessageLimitBytes = 120000
+)
 
 // T3 dispatches work to a native T3 Code thread with `t3 thread start`.
 //
@@ -146,11 +158,20 @@ func (t T3) Judge(ctx context.Context, request JudgmentRequest) (domain.Judgment
 	if err != nil {
 		return domain.Judgment{}, Metadata{}, err
 	}
+	message := t3ReadOnlyNotice + prompt
+	if len(message) > t3MaxInlineMessageBytes {
+		file, remove, err := t3StageJSON(request.OutputPath, "observation", sanitized)
+		if err != nil {
+			return domain.Judgment{}, Metadata{}, fmt.Errorf("t3 judgment: %w", err)
+		}
+		defer remove()
+		message = t3ReadOnlyNotice + judgmentFilePrompt(file, request.RepositoryPaths, request.RejectionReasons)
+	}
 	var judgment domain.Judgment
 	meta, err := t.dispatch(ctx, t3Call{
 		title: "Remontoire judgment", dir: request.WorkingDir,
 		schemaPath: request.SchemaPath, schemaJSON: request.SchemaJSON,
-		outputPath: request.OutputPath, prompt: t3ReadOnlyNotice + prompt,
+		outputPath: request.OutputPath, prompt: message,
 		validate: func() error { return domain.ValidateJudgmentEnvelope(judgment) },
 	}, &judgment)
 	if err != nil {
@@ -175,7 +196,19 @@ func (t T3) Review(ctx context.Context, request ReviewRequest) (domain.Review, M
 	if err != nil {
 		return domain.Review{}, Metadata{}, err
 	}
-	// The material travels in the prompt, and the working directory can be a
+	message := t3ReadOnlyNotice + prompt
+	if len(message) > t3MaxInlineMessageBytes {
+		file, remove, err := t3StageJSON(request.OutputPath, "material", sanitized)
+		if err != nil {
+			return domain.Review{}, Metadata{}, fmt.Errorf("t3 review: %w", err)
+		}
+		defer remove()
+		if message, err = reviewFilePrompt(request, file); err != nil {
+			return domain.Review{}, Metadata{}, err
+		}
+		message = t3ReadOnlyNotice + message
+	}
+	// The material travels with the prompt, and the working directory can be a
 	// worktree outside every T3 project, so the thread starts in the project.
 	dir := t.ProjectDir
 	if dir == "" {
@@ -185,7 +218,7 @@ func (t T3) Review(ctx context.Context, request ReviewRequest) (domain.Review, M
 	meta, err := t.dispatch(ctx, t3Call{
 		title: "Remontoire review", dir: dir,
 		schemaPath: request.SchemaPath, schemaJSON: request.SchemaJSON,
-		outputPath: request.OutputPath, prompt: t3ReadOnlyNotice + prompt,
+		outputPath: request.OutputPath, prompt: message,
 		validate: func() error { return ValidateReview(review, request.ContractHash) },
 	}, &review)
 	if err != nil {
@@ -222,7 +255,10 @@ func (t T3) dispatch(ctx context.Context, call t3Call, target any) (Metadata, er
 	if t.BaseDir != "" && (!filepath.IsAbs(t.BaseDir) || filepath.Clean(t.BaseDir) != t.BaseDir || strings.IndexFunc(t.BaseDir, unicode.IsControl) >= 0) {
 		return Metadata{}, fmt.Errorf("t3 base directory %q must be a clean absolute path without control characters", t.BaseDir)
 	}
-	schemaPath, removeSchema, err := t3SchemaFile(call.schemaPath, call.schemaJSON)
+	if len(call.prompt) > t3HardMessageLimitBytes {
+		return Metadata{}, fmt.Errorf("t3 prompt is %d bytes, exceeding the %d-byte T3 message limit", len(call.prompt), t3HardMessageLimitBytes)
+	}
+	schemaPath, removeSchema, err := t3SchemaFile(t3StageDir(call.outputPath), call.schemaPath, call.schemaJSON)
 	if err != nil {
 		return Metadata{}, err
 	}
@@ -297,9 +333,19 @@ func (t T3) dispatch(ctx context.Context, call t3Call, target any) (Metadata, er
 	return meta, nil
 }
 
+// t3StageDir is where the files for one run are staged: beside the output
+// artifact, which the t3 daemon can read even when this process has a private
+// /tmp. "" means os.TempDir.
+func t3StageDir(outputPath string) string {
+	if outputPath != "" && filepath.IsAbs(outputPath) {
+		return filepath.Dir(outputPath)
+	}
+	return ""
+}
+
 // t3SchemaFile returns a schema file for --output-schema, materializing an
 // inline schema into a private temporary file.
-func t3SchemaFile(path string, inline []byte) (string, func(), error) {
+func t3SchemaFile(stageDir, path string, inline []byte) (string, func(), error) {
 	keep := func() {}
 	if path != "" {
 		return path, keep, nil
@@ -308,16 +354,50 @@ func t3SchemaFile(path string, inline []byte) (string, func(), error) {
 	if err != nil {
 		return "", keep, err
 	}
-	file, err := os.CreateTemp("", "remontoire-t3-schema-*.json")
+	file, remove, err := t3TempFile(stageDir, ".remontoire-t3-schema-*.json", []byte(schema))
 	if err != nil {
 		return "", keep, fmt.Errorf("create t3 schema file: %w", err)
 	}
+	return file, remove, nil
+}
+
+// t3StageJSON stages sanitized JSON for a thread to read. It indents it, which
+// changes only whitespace, because the sanitized form is a single line and an
+// agent's file reader pages by line. A long string value is still a long line,
+// so the prompt also tells the thread to fall back to byte ranges.
+func t3StageJSON(outputPath, kind string, sanitized []byte) (t3DataFile, func(), error) {
+	var indented bytes.Buffer
+	if err := json.Indent(&indented, sanitized, "", "  "); err != nil {
+		return t3DataFile{}, func() {}, fmt.Errorf("indent t3 %s: %w", kind, err)
+	}
+	path, digest, remove, err := t3StageDataFile(t3StageDir(outputPath), kind, indented.Bytes())
+	return t3DataFile{path: path, digest: digest, size: indented.Len()}, remove, err
+}
+
+// t3StageDataFile writes already-sanitized data to a private file in stageDir
+// and returns its SHA-256. remove unlinks the file.
+func t3StageDataFile(stageDir, kind string, data []byte) (path string, digest string, remove func(), err error) {
+	path, remove, err = t3TempFile(stageDir, ".remontoire-t3-"+kind+"-*.json", data)
+	if err != nil {
+		return "", "", remove, fmt.Errorf("create t3 %s file: %w", kind, err)
+	}
+	sum := sha256.Sum256(data)
+	return path, hex.EncodeToString(sum[:]), remove, nil
+}
+
+// t3TempFile writes data to a new file in dir. os.CreateTemp makes it 0600.
+func t3TempFile(dir, pattern string, data []byte) (string, func(), error) {
+	keep := func() {}
+	file, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", keep, err
+	}
 	remove := func() { _ = os.Remove(file.Name()) }
-	_, writeErr := file.WriteString(schema)
+	_, writeErr := file.Write(data)
 	closeErr := file.Close()
 	if err := errors.Join(writeErr, closeErr); err != nil {
 		remove()
-		return "", keep, fmt.Errorf("write t3 schema file: %w", err)
+		return "", keep, err
 	}
 	return file.Name(), remove, nil
 }

@@ -96,6 +96,7 @@ func TestConfigRejectsInvalidT3Selections(t *testing.T) {
 		"bad option":    func(c *Config) { c.T3Options = []string{"effort"} },
 		"relative base": func(c *Config) { c.T3BaseDir = "relative" },
 		"unclean base":  func(c *Config) { c.T3BaseDir = "/srv/../t3" },
+		"control base":  func(c *Config) { c.T3BaseDir = "/srv/t\n3" },
 		"no binary":     func(c *Config) { c.T3Binary = "" },
 		"padded binary": func(c *Config) { c.T3Binary = " t3" },
 		"both t3":       func(c *Config) { c.JudgeBackend = "t3" },
@@ -118,7 +119,13 @@ func TestConfigRejectsInvalidT3Selections(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			// Defaults first: without them every case is rejected for an
+			// unset limit, whatever the mutation does.
 			cfg := t3Config(t)
+			cfg.applyDefaults()
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("unmutated config: %v", err)
+			}
 			mutate(&cfg)
 			if err := cfg.Validate(); err == nil {
 				t.Fatalf("accepted %#v", cfg)
