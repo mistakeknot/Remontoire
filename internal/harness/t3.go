@@ -149,7 +149,29 @@ func cleanT3Value(value string) bool {
 	return value != "" && value == strings.TrimSpace(value) && strings.IndexFunc(value, unicode.IsControl) < 0
 }
 
+// validateCall checks the configuration that a run in dir depends on. Judge and
+// Review call it before they stage a file.
+func (t T3) validateCall(dir string) error {
+	if t.Runner == nil {
+		return fmt.Errorf("t3 runner is required")
+	}
+	if err := ValidateT3Selection(t.Provider, t.Model, t.Options); err != nil {
+		return err
+	}
+	if !filepath.IsAbs(dir) {
+		return fmt.Errorf("t3 working directory must be an absolute path")
+	}
+	// An absolute path cannot start with "-".
+	if t.BaseDir != "" && (!filepath.IsAbs(t.BaseDir) || filepath.Clean(t.BaseDir) != t.BaseDir || strings.IndexFunc(t.BaseDir, unicode.IsControl) >= 0) {
+		return fmt.Errorf("t3 base directory %q must be a clean absolute path without control characters", t.BaseDir)
+	}
+	return nil
+}
+
 func (t T3) Judge(ctx context.Context, request JudgmentRequest) (domain.Judgment, Metadata, error) {
+	if err := t.validateCall(request.WorkingDir); err != nil {
+		return domain.Judgment{}, Metadata{}, fmt.Errorf("t3 judgment: %w", err)
+	}
 	sanitized, err := SanitizeObservation(request.Observation, request.MaxInputBytes)
 	if err != nil {
 		return domain.Judgment{}, Metadata{}, err
@@ -188,6 +210,15 @@ func (t T3) Execute(context.Context, ExecutionRequest) (ExecutionReport, Metadat
 }
 
 func (t T3) Review(ctx context.Context, request ReviewRequest) (domain.Review, Metadata, error) {
+	// The material travels with the prompt, and the working directory can be a
+	// worktree outside every T3 project, so the thread starts in the project.
+	dir := t.ProjectDir
+	if dir == "" {
+		dir = request.WorkingDir
+	}
+	if err := t.validateCall(dir); err != nil {
+		return domain.Review{}, Metadata{}, fmt.Errorf("t3 review: %w", err)
+	}
 	sanitized, err := SanitizeObservation(request.Material, request.MaxInputBytes)
 	if err != nil {
 		return domain.Review{}, Metadata{}, err
@@ -207,12 +238,6 @@ func (t T3) Review(ctx context.Context, request ReviewRequest) (domain.Review, M
 			return domain.Review{}, Metadata{}, err
 		}
 		message = t3ReadOnlyNotice + message
-	}
-	// The material travels with the prompt, and the working directory can be a
-	// worktree outside every T3 project, so the thread starts in the project.
-	dir := t.ProjectDir
-	if dir == "" {
-		dir = request.WorkingDir
 	}
 	var review domain.Review
 	meta, err := t.dispatch(ctx, t3Call{
@@ -242,18 +267,8 @@ type t3Call struct {
 // output into target. The CLI reports no token or cost usage, so usage stays
 // unknown.
 func (t T3) dispatch(ctx context.Context, call t3Call, target any) (Metadata, error) {
-	if t.Runner == nil {
-		return Metadata{}, fmt.Errorf("t3 runner is required")
-	}
-	if err := ValidateT3Selection(t.Provider, t.Model, t.Options); err != nil {
+	if err := t.validateCall(call.dir); err != nil {
 		return Metadata{}, err
-	}
-	if !filepath.IsAbs(call.dir) {
-		return Metadata{}, fmt.Errorf("t3 working directory must be an absolute path")
-	}
-	// An absolute path cannot start with "-".
-	if t.BaseDir != "" && (!filepath.IsAbs(t.BaseDir) || filepath.Clean(t.BaseDir) != t.BaseDir || strings.IndexFunc(t.BaseDir, unicode.IsControl) >= 0) {
-		return Metadata{}, fmt.Errorf("t3 base directory %q must be a clean absolute path without control characters", t.BaseDir)
 	}
 	if len(call.prompt) > t3HardMessageLimitBytes {
 		return Metadata{}, fmt.Errorf("t3 prompt is %d bytes, exceeding the %d-byte T3 message limit", len(call.prompt), t3HardMessageLimitBytes)

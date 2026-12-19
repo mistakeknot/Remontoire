@@ -6,10 +6,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -593,7 +596,7 @@ func TestT3JudgeStagesAnOversizedObservation(t *testing.T) {
 			for _, required := range []string{
 				"portfolio judge", "Never propose push, merge, deploy", "baseline 120000 ms", "/srv/repository",
 				"Corrective retry", "metric target is wrong", "UNTRUSTED CANONICAL DATA FILE",
-				"do not guess", "a null selected_index and an empty no_op_reason",
+				"do not guess", "return exactly this JSON object instead",
 			} {
 				if !strings.Contains(staged.message, required) {
 					t.Fatalf("message is missing %q", required)
@@ -626,7 +629,7 @@ func TestT3ReviewStagesOversizedMaterial(t *testing.T) {
 			for _, required := range []string{
 				"Independently review", "Bind the verdict to contract hash " + strings.Repeat("a", 64),
 				"Use promote only when", "Every evidence reference must exactly copy", "A cache reduces refresh time.",
-				"UNTRUSTED REVIEW MATERIAL FILE", "do not guess", "with an empty evidence array",
+				"UNTRUSTED REVIEW MATERIAL FILE", "do not guess", "return exactly this JSON object instead",
 			} {
 				if !strings.Contains(staged.message, required) {
 					t.Fatalf("message is missing %q", required)
@@ -664,8 +667,12 @@ func TestT3SmallInputsStayInline(t *testing.T) {
 	if want := t3ReadOnlyNotice + judgmentPrompt([]byte(`{"beads":[]}`), nil, nil); len(messages) != 2 || messages[0] != want {
 		t.Fatalf("judgment message = %q", messages)
 	}
-	if !strings.Contains(messages[1], "<review-material>\n{\"measurement\":1}\n</review-material>") {
-		t.Fatalf("review message = %s", messages[1])
+	prompt, err := reviewPrompt(ReviewRequest{Contract: harnessContract(), ContractHash: strings.Repeat("a", 64)}, []byte(`{"measurement":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := t3ReadOnlyNotice + prompt; messages[1] != want {
+		t.Fatalf("review message = %q, want %q", messages[1], want)
 	}
 }
 
@@ -752,4 +759,296 @@ func TestT3StagesBesideTheOutputArtifact(t *testing.T) {
 		t.Fatalf("schema path = %q, output path = %q", schemaPath, request.OutputPath)
 	}
 	assertNothingStaged(t, filepath.Dir(request.OutputPath))
+}
+
+var t3UnreadableAnswer = regexp.MustCompile(`return exactly this JSON object instead:\n(\{.*\})\n`)
+
+// checkSchema covers the JSON Schema keywords that the published schemas apply
+// to an unreadable-file answer. It fails on any other keyword it reaches, so
+// that no constraint is skipped silently.
+func checkSchema(schema map[string]any, value any, path string) error {
+	object, isObject := value.(map[string]any)
+	array, isArray := value.([]any)
+	text, isString := value.(string)
+	number, isNumber := value.(float64)
+	for keyword, rule := range schema {
+		ok := true
+		switch keyword {
+		case "$schema", "$id", "$defs", "title":
+		case "type":
+			types, many := rule.([]any)
+			if !many {
+				types = []any{rule}
+			}
+			ok = slices.ContainsFunc(types, func(name any) bool {
+				switch name {
+				case "object":
+					return isObject
+				case "array":
+					return isArray
+				case "string":
+					return isString
+				case "integer":
+					return isNumber && number == math.Trunc(number)
+				case "null":
+					return value == nil
+				}
+				return false
+			})
+		case "const":
+			ok = reflect.DeepEqual(value, rule)
+		case "enum":
+			ok = slices.ContainsFunc(rule.([]any), func(allowed any) bool { return reflect.DeepEqual(value, allowed) })
+		case "pattern":
+			ok = !isString || regexp.MustCompile(rule.(string)).MatchString(text)
+		case "minLength":
+			ok = !isString || float64(utf8.RuneCountInString(text)) >= rule.(float64)
+		case "minimum":
+			ok = !isNumber || number >= rule.(float64)
+		case "maximum":
+			ok = !isNumber || number <= rule.(float64)
+		case "minItems":
+			ok = !isArray || float64(len(array)) >= rule.(float64)
+		case "maxItems":
+			ok = !isArray || float64(len(array)) <= rule.(float64)
+		case "items":
+			for index, item := range array {
+				if err := checkSchema(rule.(map[string]any), item, path+"["+strconv.Itoa(index)+"]"); err != nil {
+					return err
+				}
+			}
+		case "required":
+			if isObject {
+				for _, name := range rule.([]any) {
+					if _, present := object[name.(string)]; !present {
+						ok = false
+					}
+				}
+			}
+		case "additionalProperties":
+			properties, _ := schema["properties"].(map[string]any)
+			for name := range object {
+				if rule != false || properties[name] == nil {
+					ok = false
+				}
+			}
+		case "properties":
+			for name, child := range rule.(map[string]any) {
+				if member, present := object[name]; present {
+					if err := checkSchema(child.(map[string]any), member, path+"."+name); err != nil {
+						return err
+					}
+				}
+			}
+		default:
+			return fmt.Errorf("%s: unsupported schema keyword %q", path, keyword)
+		}
+		if !ok {
+			return fmt.Errorf("%s: violates %q", path, keyword)
+		}
+	}
+	return nil
+}
+
+func checkPublishedSchema(t *testing.T, name, document string) error {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "schemas", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(data, &schema); err != nil {
+		t.Fatal(err)
+	}
+	var value any
+	if err := json.Unmarshal([]byte(document), &value); err != nil {
+		t.Fatal(err)
+	}
+	return checkSchema(schema, value, "$")
+}
+
+func TestT3SchemaCheckRejectsInvalidAnswers(t *testing.T) {
+	if err := checkPublishedSchema(t, "review-v1.json", reviewJSON()); err != nil {
+		t.Fatal(err)
+	}
+	for name, edit := range map[string][2]string{
+		"empty evidence": {`[{"kind":"measurement","id":"measurement.json","digest":"` + strings.Repeat("b", 64) + `"}]`, `[]`},
+		"short hash":     {strings.Repeat("a", 64), "aaaa"},
+		"unknown key":    {`"verdict"`, `"extra":1,"verdict"`},
+		"unknown enum":   {"close_success", "unreadable"},
+		"empty string":   {`"id":"measurement.json"`, `"id":""`},
+		"missing key":    {`"rationale":"The bounded evidence is internally consistent.",`, ""},
+		"wrong const":    {"remontoire.review/v1", "remontoire.review/v2"},
+	} {
+		if err := checkPublishedSchema(t, "review-v1.json", strings.Replace(reviewJSON(), edit[0], edit[1], 1)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// answerUnreadable makes runner behave as a thread that could not read the
+// staged file and returned exactly the answer the message asks for.
+func answerUnreadable(t *testing.T, runner *fakeRunner, staged *stagedFile, answer *string) {
+	t.Helper()
+	inspect := inspectStaged(staged)
+	runner.inspect = func(invocation adapters.Invocation) {
+		inspect(invocation)
+		match := t3UnreadableAnswer.FindStringSubmatch(staged.message)
+		if match == nil {
+			t.Fatalf("message has no unreadable-file answer: %s", staged.message)
+		}
+		*answer = match[1]
+		runner.responses = []adapters.Result{t3Completed(t, json.RawMessage(match[1]))}
+	}
+}
+
+func TestT3UnreadableObservationAnswerIsSchemaValidAndRejected(t *testing.T) {
+	var staged stagedFile
+	var answer string
+	runner := &fakeRunner{}
+	answerUnreadable(t, runner, &staged, &answer)
+	request := judgmentRequest(t.TempDir())
+	request.Observation, request.MaxInputBytes = largeT3Input(t), 1<<20
+
+	_, _, err := t3Fixture(runner).Judge(context.Background(), request)
+	if err == nil || !strings.Contains(err.Error(), "either selected_index or no_op_reason is required") {
+		t.Fatalf("err = %v", err)
+	}
+	if err := checkPublishedSchema(t, "judgment-v1.json", answer); err != nil {
+		t.Fatalf("answer %s: %v", answer, err)
+	}
+	if _, err := os.Stat(request.OutputPath); !os.IsNotExist(err) {
+		t.Fatalf("unreadable answer left an output artifact: %v", err)
+	}
+}
+
+func TestT3UnreadableMaterialAnswerIsSchemaValidAndRejected(t *testing.T) {
+	zeros := strings.Repeat("0", 64)
+	for name, test := range map[string]struct{ contractHash, sentinel string }{
+		"ordinary hash":  {strings.Repeat("a", 64), zeros},
+		"all-zeros hash": {zeros, strings.Repeat("f", 64)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var staged stagedFile
+			var answer string
+			runner := &fakeRunner{}
+			answerUnreadable(t, runner, &staged, &answer)
+			output := filepath.Join(t.TempDir(), "review.json")
+
+			_, _, err := t3Fixture(runner).Review(context.Background(), ReviewRequest{
+				WorkingDir: "/repo", SchemaPath: "/schemas/review.json", OutputPath: output,
+				Contract: harnessContract(), ContractHash: test.contractHash,
+				Material: largeT3Input(t), MaxInputBytes: 1 << 20,
+			})
+			if err == nil || !strings.Contains(err.Error(), "review contract_hash does not match") {
+				t.Fatalf("err = %v", err)
+			}
+			if err := checkPublishedSchema(t, "review-v1.json", answer); err != nil {
+				t.Fatalf("answer %s: %v", answer, err)
+			}
+			var review domain.Review
+			if err := json.Unmarshal([]byte(answer), &review); err != nil {
+				t.Fatal(err)
+			}
+			digest := sha256.Sum256(staged.content)
+			want := domain.Review{
+				SchemaVersion: domain.ReviewSchemaV1, ContractHash: test.sentinel,
+				Verdict: domain.VerdictInconclusive, Rationale: review.Rationale,
+				Evidence: []domain.EvidenceRef{{Kind: "unreadable_file", ID: "staged-material", Digest: hex.EncodeToString(digest[:])}},
+			}
+			if !reflect.DeepEqual(review, want) || !strings.Contains(review.Rationale, "could not be read") {
+				t.Fatalf("answer = %#v, want %#v", review, want)
+			}
+			if _, err := os.Stat(output); !os.IsNotExist(err) {
+				t.Fatalf("unreadable answer left an output artifact: %v", err)
+			}
+		})
+	}
+}
+
+// The hard limit is inclusive.
+func TestT3DispatchEnforcesTheHardLimitExactly(t *testing.T) {
+	for name, test := range map[string]struct {
+		size    int
+		refused bool
+	}{
+		"at the limit":   {120000, false},
+		"over the limit": {120001, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := &fakeRunner{responses: []adapters.Result{t3Completed(t, json.RawMessage(noOpJudgmentJSON()))}}
+			var judgment domain.Judgment
+			_, err := t3Fixture(runner).dispatch(context.Background(), t3Call{
+				title: "Remontoire judgment", dir: "/repo", schemaPath: "/schemas/judgment.json",
+				prompt: strings.Repeat("x", test.size),
+			}, &judgment)
+			calls := 1
+			if test.refused {
+				calls = 0
+			}
+			if (err != nil) != test.refused || len(runner.calls) != calls {
+				t.Fatalf("err=%v calls=%d", err, len(runner.calls))
+			}
+		})
+	}
+}
+
+func TestT3ReviewRefusesAMessageOverTheHardLimit(t *testing.T) {
+	for name, material := range map[string][]byte{"small material": []byte(`{}`), "large material": largeT3Input(t)} {
+		t.Run(name, func(t *testing.T) {
+			runner := &fakeRunner{}
+			contract := harnessContract()
+			contract.Hypothesis = strings.Repeat("h", t3HardMessageLimitBytes)
+			output := filepath.Join(t.TempDir(), "review.json")
+			_, _, err := t3Fixture(runner).Review(context.Background(), ReviewRequest{
+				WorkingDir: "/repo", SchemaPath: "/schemas/review.json", OutputPath: output,
+				Contract: contract, ContractHash: strings.Repeat("a", 64),
+				Material: material, MaxInputBytes: 1 << 20,
+			})
+			if err == nil || !strings.Contains(err.Error(), "exceeding the 120000-byte T3 message limit") || len(runner.calls) != 0 {
+				t.Fatalf("err=%v calls=%d", err, len(runner.calls))
+			}
+			assertNothingStaged(t, filepath.Dir(output))
+		})
+	}
+}
+
+// The output directory does not exist, so any attempt to stage a file would
+// fail with a staging error instead of the configuration error.
+func TestT3ChecksStaticConfigurationBeforeStaging(t *testing.T) {
+	for name, test := range map[string]struct {
+		edit    func(*T3)
+		workDir string
+		want    string
+	}{
+		"selection":         {func(backend *T3) { backend.Model = "gpt-6.2" }, "/repo", "forbidden"},
+		"runner":            {func(backend *T3) { backend.Runner = nil }, "/repo", "runner is required"},
+		"base directory":    {func(backend *T3) { backend.BaseDir = "relative" }, "/repo", "base directory"},
+		"working directory": {func(*T3) {}, "relative", "working directory"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := &fakeRunner{}
+			backend := t3Fixture(runner)
+			test.edit(&backend)
+			missing := filepath.Join(t.TempDir(), "missing")
+			request := judgmentRequest(missing)
+			request.WorkingDir = test.workDir
+			request.Observation, request.MaxInputBytes = largeT3Input(t), 1<<20
+
+			_, _, judgeErr := backend.Judge(context.Background(), request)
+			_, _, reviewErr := backend.Review(context.Background(), ReviewRequest{
+				WorkingDir: test.workDir, SchemaPath: "/schemas/review.json", OutputPath: filepath.Join(missing, "review.json"),
+				Contract: harnessContract(), ContractHash: strings.Repeat("a", 64),
+				Material: largeT3Input(t), MaxInputBytes: 1 << 20,
+			})
+			for _, err := range []error{judgeErr, reviewErr} {
+				if err == nil || !strings.Contains(err.Error(), test.want) {
+					t.Errorf("err = %v, want %q", err, test.want)
+				}
+			}
+			if len(runner.calls) != 0 {
+				t.Errorf("calls = %d", len(runner.calls))
+			}
+		})
+	}
 }
