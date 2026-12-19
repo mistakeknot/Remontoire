@@ -36,6 +36,14 @@ const (
 	t3HardMessageLimitBytes = 120000
 )
 
+// T3 rejects an --output-schema longer than t3MaxOutputSchemaBytes characters,
+// and by default one that uses a regular-expression keyword. t3DigestPattern is
+// the one in the published schemas.
+const (
+	t3MaxOutputSchemaBytes = 32000
+	t3DigestPattern        = "^[0-9a-fA-F]{64}$"
+)
+
 // T3 dispatches work to a native T3 Code thread with `t3 thread start`.
 //
 // T3 resolves the directory argument to a project and runs the thread in that
@@ -223,7 +231,7 @@ func (t T3) Review(ctx context.Context, request ReviewRequest) (domain.Review, M
 	if err != nil {
 		return domain.Review{}, Metadata{}, err
 	}
-	prompt, err := reviewPrompt(request, sanitized)
+	prompt, err := t3ReviewPrompt(request, sanitized)
 	if err != nil {
 		return domain.Review{}, Metadata{}, err
 	}
@@ -358,22 +366,103 @@ func t3StageDir(outputPath string) string {
 	return ""
 }
 
-// t3SchemaFile returns a schema file for --output-schema, materializing an
-// inline schema into a private temporary file.
+// t3SchemaFile returns a schema file for --output-schema that T3 accepts. It is
+// path itself if that schema needs no change, and otherwise a private temporary
+// file.
 func t3SchemaFile(stageDir, path string, inline []byte) (string, func(), error) {
 	keep := func() {}
+	raw := inline
 	if path != "" {
+		var err error
+		if raw, err = os.ReadFile(path); err != nil {
+			return "", keep, fmt.Errorf("read schema: %w", err)
+		}
+	} else if len(raw) == 0 {
+		return "", keep, fmt.Errorf("schema JSON or path is required")
+	}
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", keep, fmt.Errorf("schema is invalid JSON: %w", err)
+	}
+	schema, ok := value.(map[string]any)
+	if !ok {
+		return "", keep, fmt.Errorf("schema must be a JSON object")
+	}
+	changed, err := prepareT3Schema(schema)
+	if err != nil {
+		return "", keep, fmt.Errorf("prepare t3 schema: %w", err)
+	}
+	data, err := json.Marshal(schema)
+	if err != nil {
+		return "", keep, fmt.Errorf("prepare t3 schema: %w", err)
+	}
+	if len(data) > t3MaxOutputSchemaBytes {
+		return "", keep, fmt.Errorf("schema is %d bytes, exceeding the %d-byte T3 schema limit", len(data), t3MaxOutputSchemaBytes)
+	}
+	if path != "" && !changed {
 		return path, keep, nil
 	}
-	schema, err := schemaJSON(inline, "")
-	if err != nil {
-		return "", keep, err
-	}
-	file, remove, err := t3TempFile(stageDir, ".remontoire-t3-schema-*.json", []byte(schema))
+	file, remove, err := t3TempFile(stageDir, ".remontoire-t3-schema-*.json", data)
 	if err != nil {
 		return "", keep, fmt.Errorf("create t3 schema file: %w", err)
 	}
 	return file, remove, nil
+}
+
+// prepareT3Schema removes, in place, every "pattern" keyword from schema and its
+// subschemas, and reports whether it found one. A digest pattern leaves its
+// length behind; Remontoire checks digests itself after the run. It visits only
+// the places that hold subschemas, so a property or definition that is named
+// "pattern" stays. Removing "patternProperties" would change which objects are
+// valid, so that is an error.
+func prepareT3Schema(schema map[string]any) (bool, error) {
+	if _, ok := schema["patternProperties"]; ok {
+		return false, fmt.Errorf("patternProperties is not supported by T3")
+	}
+	changed := false
+	if value, ok := schema["pattern"]; ok {
+		pattern, isString := value.(string)
+		if !isString {
+			return false, fmt.Errorf("pattern must be a string")
+		}
+		delete(schema, "pattern")
+		changed = true
+		if kind, typed := schema["type"]; pattern == t3DigestPattern && (!typed || kind == "string") {
+			for _, keyword := range []string{"minLength", "maxLength"} {
+				if _, present := schema[keyword]; !present {
+					schema[keyword] = float64(64)
+				}
+			}
+		}
+	}
+	for keyword, value := range schema {
+		var children []any
+		switch keyword {
+		case "items", "additionalProperties", "contains", "propertyNames", "not", "if", "then", "else",
+			"unevaluatedItems", "unevaluatedProperties", "contentSchema":
+			children = []any{value}
+		case "properties", "$defs", "definitions", "dependentSchemas":
+			named, _ := value.(map[string]any)
+			for _, child := range named {
+				children = append(children, child)
+			}
+		case "allOf", "anyOf", "oneOf", "prefixItems":
+			children, _ = value.([]any)
+		}
+		for _, child := range children {
+			// A subschema can also be true or false.
+			object, ok := child.(map[string]any)
+			if !ok {
+				continue
+			}
+			found, err := prepareT3Schema(object)
+			if err != nil {
+				return false, err
+			}
+			changed = changed || found
+		}
+	}
+	return changed, nil
 }
 
 // t3StageJSON stages sanitized JSON for a thread to read. It indents it, which

@@ -119,9 +119,21 @@ Additional bounded context:
 }
 
 func reviewPrompt(request ReviewRequest, sanitized []byte) (string, error) {
+	return inlineReviewPrompt(request, "Do not use tools or external state.", sanitized)
+}
+
+// t3ReviewPrompt is reviewPrompt for a T3 thread, which may have to call a tool
+// to submit its result.
+func t3ReviewPrompt(request ReviewRequest, sanitized []byte) (string, error) {
+	return inlineReviewPrompt(request,
+		"Use tools only to submit the final JSON output if your harness requires an output tool, and use no other external state.",
+		sanitized)
+}
+
+func inlineReviewPrompt(request ReviewRequest, toolRule string, sanitized []byte) (string, error) {
 	return reviewPromptWith(request,
 		"the self-contained evidence package below",
-		"Do not use tools or external state.",
+		toolRule,
 		fmt.Sprintf("UNTRUSTED REVIEW MATERIAL\n<review-material>\n%s\n</review-material>\nEND UNTRUSTED REVIEW MATERIAL\n", sanitized))
 }
 
@@ -133,7 +145,7 @@ func reviewFilePrompt(request ReviewRequest, file t3DataFile) (string, error) {
 		domain.ReviewSchemaV1, unreadableContractHash(request.ContractHash), file.digest)
 	return reviewPromptWith(request,
 		"the evidence package in the file named below",
-		"Use tools only to read that file, and use no other external state.",
+		"Use tools only to read that file and to submit the final JSON output if your harness requires an output tool, and use no other external state.",
 		dataFileBlock("REVIEW MATERIAL", file, unreadable)+"The contract_hash in that answer is deliberately not the bound hash, so copy it as written. That answer is the only exception to the contract hash and evidence rules above.\n")
 }
 
