@@ -1,9 +1,9 @@
-# zklw Operations
+# Linux Server Operations
 
-Remontoire runs on zklw as the `mk` user. The systemd user timer starts one
-proposal cycle per day. A scheduled cycle may observe, rank, and create at most
-one deduplicated P4 experiment; it cannot approve execution or land production
-changes.
+Remontoire runs on the Linux development server as the service user `<user>`.
+The systemd user timer starts one proposal cycle per day. A scheduled cycle may
+observe, rank, and create at most one deduplicated P4 experiment; it cannot
+approve execution or land production changes.
 
 ## Installed Layout
 
@@ -18,73 +18,72 @@ changes.
 | User units | `~/.config/systemd/user/remontoire.{service,timer}` |
 
 The config contains paths and backend choices only. Do not add credentials to
-the config or unit. The Codex harness first uses `bb pool exec` to fetch the
-current machine credential in memory and run on the primary enrolled host. If
-the pool or its host runner is definitely unavailable before Codex starts, the
-harness falls back once to direct Codex. Unknown or post-start failures are not
-replayed. Cycle records identify `pooled`, `pool-unconfirmed` (no confirmed
-provider pin), or `direct-fallback` transport. Even a zero exit without the
-pooler's provider-pin marker is unconfirmed and is not replayed.
-The short-lived `0600` prompt handoff uses the same fixed default as the host:
-`$HOME/.local/state/bb-account-pool/exec-input`. It stays visible despite the
-unit's private `/tmp` and is deleted when the invocation returns. Remontoire and
-the enrolled host must run as the same user. A 414 KiB prompt travels by file,
-never as one argv string (Linux limits each string to about 128 KiB).
+the config or unit.
 
-The pool host creates the default directory with mode `0700` when missing and
-checks its effective owner and exact permissions before opening a prompt.
-The default works after plugin reload without changing BB's startup environment.
-An existing `BB_ACCOUNT_POOL_EXEC_INPUT_DIR` server-startup override wins; it
-must match the caller's input directory. CLI, settings RPC and KV cannot change
-this operator-owned path.
+## Backends
 
-The effective zklw unit has `ProtectHome=read-only`, `ProtectSystem=strict` and
-`PrivateTmp=yes`. Its current writable paths do not include the input directory.
-Before the next separately approved service activation, the coordinator must
-pre-create `/home/mk/.local/state/bb-account-pool/exec-input` owned by `mk`, mode
-`0700`, and add this line without clearing existing `ReadWritePaths` entries:
+`judge_backend` and `reviewer_backend` each take `codex`, `claude` or `t3`, and
+the two must differ.
 
-```ini
-[Service]
-ReadWritePaths=/home/mk/.local/state/bb-account-pool/exec-input
+### Direct CLI (`codex`, `claude`)
+
+The Codex backend runs `codex exec` once, with the prompt on stdin. It does not
+use BB or its Account Pooler, so the calls count against the account signed in at
+`~/.codex/auth.json`. The backend does not retry a failed call. New cycle
+records carry `direct` transport. Older records that carry `pooled`,
+`pool-unconfirmed` or `direct-fallback` still decode and replay.
+
+The proposal unit keeps a dedicated writable Codex runtime home and binds only
+`~/.codex/auth.json` into it. That one file remains writable so Codex can persist
+token refreshes; the rest of `~/.codex` stays read-only. Claude uses the service
+user's existing session during manual approved execution or review.
+
+### Native T3 (`t3`)
+
+The `t3` backend starts one T3 Code thread per call with `t3 thread start --wait
+--json`, with the prompt on stdin. Cycle records carry `t3-native` transport. To
+select it, set these fields in the operator config, together with `t3` as the
+judge or reviewer backend:
+
+```json
+{
+  "t3_provider": "claudeAgent",
+  "t3_model": "claude-opus-5-5"
+}
 ```
 
-The path must exist before service start; a missing-path `-` prefix would not
-grant access later. No unit, live directory or service activation is changed by
-this branch. This narrow writable exception preserves home protection and
-private temporary files; see [systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#ReadWritePaths=).
-The Linux host reads only
-regular, non-symlink direct children through checked `O_NOFOLLOW` descriptors.
-It refuses root, home, its configured/default Codex homes, their ancestors and
-their descendants. It does not repair unsafe ownership or permissions.
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `t3_provider` | yes | T3 provider instance ID |
+| `t3_model` | yes | Model slug; `gpt-6.2*` is rejected |
+| `t3_options` | no | List of `key=value` model options |
+| `t3_binary` | no | Defaults to `t3` on `PATH` |
+| `t3_base_dir` | no | Clean absolute path of the T3 base directory |
 
-Streaming through the CLI request body would avoid the prompt file but requires
-core CLI/transport changes, payload-limit and cancellation handling beyond a
-plugin-only reload. The default directory reuses the existing 8 MiB bounded
-file/host RPC contract and needs only the writable-path exception above. No
-pooled bearer is stored in the prompt file.
+The provider, the model and option keys must not start with `-`. The judge and
+the reviewer must come from different labs, so `t3` with an OpenAI or Codex
+provider or model cannot be paired with `codex`, and `t3` with a Claude or
+Anthropic provider or model cannot be paired with `claude`. A selection whose
+provider and model name different labs, such as `claudeAgent` with `gpt-6.3`, is
+rejected.
 
-The pooled child belongs to the BB host daemon, not to `remontoire.service`.
-Consequently the service's `ProtectHome`, `PrivateTmp`, sanitized environment,
-and dedicated `CODEX_HOME` do not contain that child; Codex's own `--sandbox`
-and approval policy remain the execution boundary. The rollout canary must also
-confirm that the installed Codex honors the explicit pooled `-c` provider
-settings when `--ignore-user-config` is present.
-Pooled calls contain no caller `-c`/`--config`: the host owns the provider pin,
-`approval_policy="never"`, and `sandbox_workspace_write.network_access=false`
-inside `exec`. The direct fallback retains those last two execution restrictions
-as direct-only arguments. The pooler's narrow argument allowlist rejects
-profiles, alternate providers, and arbitrary configuration.
+Know these limits before selecting it (T3 CLI 0.1.17):
 
-The proposal unit retains a dedicated writable Codex runtime home for that
-direct fallback and binds only `~/.codex/auth.json` into it. That one file
-remains writable so Codex can persist token refreshes; the rest of `~/.codex`
-stays read-only. Claude uses the existing `mk` user session during manual
-approved execution or review.
+- The thread runs in the root folder of the T3 project that contains the
+  requested directory, not in that directory. Review requests `project_dir`,
+  because the material travels in the prompt. The CLI has no sandbox, approval or
+  tool flags, so judgment and review are asked, not forced, to stay read-only.
+- `t3` does not execute. It cannot be confined to an isolated worktree, so it is
+  not registered as an executor and its execution call always fails.
+- Interrupting Remontoire stops the waiting CLI, not the T3 thread. Stop the
+  thread in T3.
+- Token usage and cost are not reported, so they stay unknown in the records.
+- It has not been run under the proposal unit's sandbox. `ProtectHome=read-only`
+  may block the T3 CLI. Run a separately approved canary before scheduling it.
 
 ## Install Without Activation
 
-Use the pushed `main` revision. Source moves between the Mac and zklw through
+Use the pushed `main` revision. Source moves between the Mac and the server through
 GitHub, not Mutagen.
 
 ```bash
@@ -116,8 +115,6 @@ Run every check before the first service invocation:
 
 ```bash
 ~/.local/bin/remontoire --config="$HOME/.config/remontoire/config.json" doctor --json
-bb pool status --json
-bb pool config
 test -r "$HOME/.codex/auth.json" && test -w "$HOME/.codex/auth.json"
 systemd-analyze verify ~/.config/systemd/user/remontoire.service ~/.config/systemd/user/remontoire.timer
 systemctl --user status remontoire.timer --no-pager

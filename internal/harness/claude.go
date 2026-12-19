@@ -247,6 +247,29 @@ func schemaJSON(inline []byte, path string) (string, error) {
 	return string(canonical), nil
 }
 
+// decodeStrictPayload decodes exactly one JSON value with no duplicate,
+// case-aliased or unknown fields.
+func decodeStrictPayload(payload []byte, target any) error {
+	if err := strictjson.RejectDuplicateKeys(payload); err != nil {
+		return err
+	}
+	if err := strictjson.RejectNonExactFields(payload, target); err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		if err == nil {
+			err = fmt.Errorf("multiple JSON values")
+		}
+		return err
+	}
+	return nil
+}
+
 func decodeClaude(stdout []byte, target any) error {
 	_, _, err := decodeClaudeWithUsage(stdout, target)
 	return err
@@ -284,21 +307,7 @@ func decodeClaudeWithUsage(stdout []byte, target any) (int, *float64, error) {
 	if len(payload) == 0 {
 		return envelope.NumTurns, cost, fmt.Errorf("claude result has no structured_output")
 	}
-	if err := strictjson.RejectDuplicateKeys(payload); err != nil {
-		return envelope.NumTurns, cost, fmt.Errorf("decode structured_output: %w", err)
-	}
-	if err := strictjson.RejectNonExactFields(payload, target); err != nil {
-		return envelope.NumTurns, cost, fmt.Errorf("decode structured_output: %w", err)
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return envelope.NumTurns, cost, fmt.Errorf("decode structured_output: %w", err)
-	}
-	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		if err == nil {
-			err = fmt.Errorf("multiple JSON values")
-		}
+	if err := decodeStrictPayload(payload, target); err != nil {
 		return envelope.NumTurns, cost, fmt.Errorf("decode structured_output: %w", err)
 	}
 	return envelope.NumTurns, cost, nil

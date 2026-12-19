@@ -2,10 +2,14 @@ package harness
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/mistakeknot/Remontoire/internal/adapters"
 )
 
 var sensitiveKey = regexp.MustCompile(`(?i)(api[-_]?key|access[-_]?key|authorization|credential|password|passwd|private[-_]?key|secret|token)`)
@@ -14,6 +18,46 @@ var sensitiveValue = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(gh[pousr]_[A-Za-z0-9_]{20,})`),
 	regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_-]{20,})`),
 	regexp.MustCompile(`(?i)(xox[bpras]-[A-Za-z0-9-]{20,})`),
+}
+
+// maxErrorDetail bounds the backend text quoted in an error message.
+const maxErrorDetail = 500
+
+// errorText trims text, removes known credential shapes and then cuts it to
+// limit bytes without splitting a rune.
+func errorText(text string, limit int) string {
+	for _, pattern := range sensitiveValue {
+		text = pattern.ReplaceAllString(text, "[REDACTED]")
+	}
+	text = strings.TrimSpace(text)
+	if len(text) <= limit {
+		return text
+	}
+	for limit > 0 && !utf8.RuneStart(text[limit]) {
+		limit--
+	}
+	return text[:limit]
+}
+
+// redactedError reports a runner failure in redacted text and keeps its cause
+// for errors.Is.
+type redactedError struct {
+	message string
+	cause   error
+}
+
+func (e *redactedError) Error() string { return e.message }
+func (e *redactedError) Unwrap() error { return e.cause }
+
+// backendError describes a run that failed without an exit status. A
+// CommandError is left out of the chain because it carries raw stderr.
+func backendError(backend string, err error, detail string) error {
+	cause := err
+	var commandErr *adapters.CommandError
+	if errors.As(err, &commandErr) {
+		cause = commandErr.Cause
+	}
+	return &redactedError{message: backend + " backend: " + errorText(err.Error(), 300) + detail, cause: cause}
 }
 
 func SanitizeObservation(raw []byte, maxBytes int) ([]byte, error) {
@@ -90,23 +134,4 @@ func safeEnvironment() ([]string, func(), error) {
 
 func SafeEnvironment() ([]string, func(), error) {
 	return safeEnvironment()
-}
-
-// poolEnvironment carries the caller's BB context to admission only. An
-// inherited ID is a claim, not proof: BB validates the live thread, environment
-// and primary host before starting the provider. Never use this for model or
-// benchmark children, and never discover or substitute another thread ID.
-func poolEnvironment(base []string) []string {
-	allowed := map[string]bool{
-		"BB_THREAD_ID": true, "BB_PROJECT_ID": true, "BB_ENVIRONMENT_ID": true,
-		"BB_CLI": true, "BB_SERVER_URL": true, "BB_HOST_DAEMON_PORT": true,
-	}
-	result := append([]string(nil), base...)
-	for _, entry := range environ() {
-		key, _, ok := strings.Cut(entry, "=")
-		if ok && allowed[key] {
-			result = append(result, entry)
-		}
-	}
-	return result
 }

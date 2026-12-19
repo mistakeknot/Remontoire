@@ -19,6 +19,7 @@ for recovery. Changing a backlog path does not migrate issues or cycle state.
 - Intercore owns durable state, locks, events, replay inputs, and receipts.
 - Ockham owns strategic intent and dispatch policy.
 - Codex, Claude, Skaffen, and Clavain are execution harnesses.
+- Judgment and review can also dispatch a native T3 Code thread.
 - Interpath owns generated roadmap artifacts.
 
 The v0.1 loop is:
@@ -121,7 +122,7 @@ systemctl --user list-timers remontoire.timer --all --no-pager
 ```
 
 The detailed deployment, recovery, and uninstall procedures remain in the
-[`zklw operations runbook`](docs/operations/zklw.md).
+[operations runbook](docs/operations/linux-server.md).
 
 ## First-Class Agency Contract
 
@@ -150,8 +151,8 @@ v0.1 is deployed on zklw and remains under active development. The product
 contract is in
 [`docs/PRD.md`](docs/PRD.md), the implementation plan is in
 [`docs/plans/2026-07-13-remontoire-v0.1.md`](docs/plans/2026-07-13-remontoire-v0.1.md),
-and the zklw deployment runbook is in
-[`docs/operations/zklw.md`](docs/operations/zklw.md).
+and the Linux server deployment runbook is in
+[`docs/operations/linux-server.md`](docs/operations/linux-server.md).
 
 ## License
 

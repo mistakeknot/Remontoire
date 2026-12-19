@@ -11,6 +11,7 @@ import (
 	"github.com/mistakeknot/Remontoire/internal/adapters"
 	"github.com/mistakeknot/Remontoire/internal/cycle"
 	"github.com/mistakeknot/Remontoire/internal/domain"
+	"github.com/mistakeknot/Remontoire/internal/harness"
 	receiptpkg "github.com/mistakeknot/Remontoire/internal/receipt"
 )
 
@@ -376,5 +377,36 @@ func TestReceiptCommandsRejectUnsafeCycleID(t *testing.T) {
 	code, _, stderr := runJSON(t, application, "receipt", "show", filepath.Join("..", "escape"), "--json")
 	if code != ExitFailure || !strings.Contains(stderr, "unsafe") {
 		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+}
+
+// Receipts written before the BB pool was retired keep their transport strings.
+func TestReplayReceiptAcceptsHistoricalCodexTransports(t *testing.T) {
+	for _, transport := range []string{
+		harness.CodexTransportPooled, harness.CodexTransportPoolUnconfirmed, harness.CodexTransportDirectFallback,
+	} {
+		t.Run(transport, func(t *testing.T) {
+			application := testApplication(t, &fakeEngine{})
+			value, _ := replayFixture(t, application)
+			value.Cycle.JudgmentTransport = transport
+			value.Cycle.JudgmentAttempts = []domain.JudgmentAttempt{{Number: 1, Backend: "codex", Transport: transport}}
+			value.Cycle.Execution = &domain.ExecutionRecord{Backend: "codex", Transport: transport}
+			value.Cycle.Resolution = &domain.ReviewResolution{ReviewerBackend: "codex", ReviewerTransport: transport}
+			rewriteReplayReceipt(t, application, value.Cycle, value.TerminalAt)
+
+			result, err := application.ReplayReceipt(value.Cycle.ID)
+			if err != nil || !result.Verified {
+				t.Fatalf("result=%#v err=%v", result, err)
+			}
+			stored, err := application.ShowReceipt(value.Cycle.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := stored.Cycle
+			if got.JudgmentTransport != transport || got.JudgmentAttempts[0].Transport != transport ||
+				got.Execution.Transport != transport || got.Resolution.ReviewerTransport != transport {
+				t.Fatalf("transports = %#v", got)
+			}
+		})
 	}
 }
