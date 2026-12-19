@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mistakeknot/Remontoire/internal/domain"
+	"github.com/mistakeknot/Remontoire/internal/harness"
 	"github.com/mistakeknot/Remontoire/internal/strictjson"
 )
 
@@ -42,6 +43,11 @@ type Config struct {
 	CodexModel             string      `json:"codex_model,omitempty"`
 	ClaudeBinary           string      `json:"claude_binary,omitempty"`
 	ClaudeModel            string      `json:"claude_model,omitempty"`
+	T3Binary               string      `json:"t3_binary,omitempty"`
+	T3Provider             string      `json:"t3_provider,omitempty"`
+	T3Model                string      `json:"t3_model,omitempty"`
+	T3Options              []string    `json:"t3_options,omitempty"`
+	T3BaseDir              string      `json:"t3_base_dir,omitempty"`
 }
 
 func LoadConfig(path string) (Config, error) {
@@ -96,6 +102,7 @@ func (c *Config) applyDefaults() {
 	defaults := map[*string]string{
 		&c.IntercoreBinary: "ic", &c.BeadsBinary: "bd", &c.OckhamBinary: "ockham",
 		&c.GitBinary: "git", &c.BashBinary: "bash", &c.CodexBinary: "codex", &c.ClaudeBinary: "claude",
+		&c.T3Binary: "t3",
 	}
 	for target, value := range defaults {
 		if *target == "" {
@@ -136,10 +143,13 @@ func (c Config) Validate() error {
 		return fmt.Errorf("default_mode must be proposal or shadow")
 	}
 	if strings.TrimSpace(c.JudgeBackend) != c.JudgeBackend || strings.TrimSpace(c.ReviewerBackend) != c.ReviewerBackend || !supportedBackend(c.JudgeBackend) || !supportedBackend(c.ReviewerBackend) {
-		return fmt.Errorf("judge_backend and reviewer_backend must be codex or claude")
+		return fmt.Errorf("judge_backend and reviewer_backend must be codex, claude or t3")
 	}
 	if strings.EqualFold(c.JudgeBackend, c.ReviewerBackend) {
 		return fmt.Errorf("judge_backend and reviewer_backend must be different")
+	}
+	if err := c.validateT3(); err != nil {
+		return err
 	}
 	if c.MaxInputBytes < 1024 || c.MaxInputBytes > 8<<20 {
 		return fmt.Errorf("max_input_bytes must be between 1024 and %d", 8<<20)
@@ -155,8 +165,43 @@ func (c Config) Validate() error {
 		"intercore_binary": c.IntercoreBinary, "beads_binary": c.BeadsBinary, "ockham_binary": c.OckhamBinary,
 		"git_binary": c.GitBinary, "bash_binary": c.BashBinary, "codex_binary": c.CodexBinary, "claude_binary": c.ClaudeBinary,
 	} {
-		if strings.TrimSpace(value) == "" || strings.TrimSpace(value) != value || strings.ContainsAny(value, "\x00\r\n") {
+		if !cleanBinary(value) {
 			return fmt.Errorf("%s is invalid", name)
+		}
+	}
+	return nil
+}
+
+func cleanBinary(value string) bool {
+	return value != "" && value == strings.TrimSpace(value) && !strings.ContainsAny(value, "\x00\r\n")
+}
+
+// usesT3 reports whether judging or reviewing is dispatched through T3.
+func (c Config) usesT3() bool {
+	return strings.EqualFold(c.JudgeBackend, "t3") || strings.EqualFold(c.ReviewerBackend, "t3")
+}
+
+// validateT3 applies only when T3 is selected, so existing configs need none of
+// the t3_* fields.
+func (c Config) validateT3() error {
+	if !c.usesT3() {
+		return nil
+	}
+	if err := harness.ValidateT3Selection(c.T3Provider, c.T3Model, c.T3Options); err != nil {
+		return err
+	}
+	if !cleanBinary(c.T3Binary) {
+		return fmt.Errorf("t3_binary is invalid")
+	}
+	if c.T3BaseDir != "" && (!filepath.IsAbs(c.T3BaseDir) || filepath.Clean(c.T3BaseDir) != c.T3BaseDir) {
+		return fmt.Errorf("t3_base_dir must be a clean absolute path")
+	}
+	// The other side must not come from the vendor that T3 is relaying to,
+	// whether the provider id or the model name says so.
+	lab := harness.T3{Provider: c.T3Provider, Model: c.T3Model}.Lab()
+	for _, other := range []string{c.JudgeBackend, c.ReviewerBackend} {
+		if lab != "" && strings.EqualFold(other, lab) {
+			return fmt.Errorf("t3_provider %q with t3_model %q is not independent of the %s backend", c.T3Provider, c.T3Model, lab)
 		}
 	}
 	return nil
@@ -164,7 +209,7 @@ func (c Config) Validate() error {
 
 func supportedBackend(value string) bool {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "codex", "claude":
+	case "codex", "claude", "t3":
 		return true
 	default:
 		return false

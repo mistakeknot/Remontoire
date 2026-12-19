@@ -34,6 +34,8 @@ are invoked as argv through narrow adapters:
 - `ockham`: supplies intent-derived offsets and halt policy when available.
 - `codex` or `claude`: performs structured portfolio judgment, bounded
   execution, and independent review.
+- `t3`: performs judgment and review through a native T3 Code thread. Its
+  limits are in [server operations](operations/linux-server.md#native-t3-t3).
 - `sync-roadmap-json.sh`: regenerates the canonical machine-readable roadmap.
 
 The first four adapters are required for an active proposal cycle except that

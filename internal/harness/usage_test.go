@@ -137,8 +137,8 @@ func TestCodexExecuteReportsTokensAndUnknownCost(t *testing.T) {
 	if err := os.WriteFile(output, []byte(executionReportJSON()), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runner := &fakeRunner{responses: []adapters.Result{{Stdout: codexFixture(t, "executor.jsonl"), Stderr: []byte(poolStartMarker + "\n")}}}
-	backend := Codex{Binary: "codex", Model: "gpt-5.4", PoolInputDir: dir, Runner: runner}
+	runner := &fakeRunner{responses: []adapters.Result{{Stdout: codexFixture(t, "executor.jsonl")}}}
+	backend := Codex{Binary: "codex", Model: "gpt-5.4", Runner: runner}
 	_, meta, err := backend.Execute(context.Background(), ExecutionRequest{
 		Worktree: "/worktree", SchemaPath: "/schemas/execution.json", OutputPath: output, Contract: harnessContract(),
 	})
@@ -270,8 +270,8 @@ func TestCodexUsageIsUnknownWhenTheRunErrored(t *testing.T) {
 		t.Fatalf("truncated run usage = %+v, want all unknown", usage)
 	}
 	// End to end: a valid prefix plus ErrOutputLimit must not read as known usage.
-	runner := &fakeRunner{responses: []adapters.Result{{Stdout: valid, Stderr: []byte(poolStartMarker + "\n")}}, errors: []error{adapters.ErrOutputLimit}}
-	backend := Codex{Binary: "codex", Model: "gpt-5.4", PoolInputDir: t.TempDir(), Runner: runner}
+	runner := &fakeRunner{responses: []adapters.Result{{Stdout: valid}}, errors: []error{adapters.ErrOutputLimit}}
+	backend := Codex{Binary: "codex", Model: "gpt-5.4", Runner: runner}
 	_, meta, err := backend.Execute(context.Background(), ExecutionRequest{
 		Worktree: "/worktree", SchemaPath: "/schemas/execution.json", OutputPath: filepath.Join(t.TempDir(), "o.json"), Contract: harnessContract(),
 	})

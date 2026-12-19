@@ -133,9 +133,9 @@ structured logs, a dry-run configuration check, and an operator runbook.
 - Candidate cap: one P4 experiment per cycle.
 - Approval: human required before execution.
 - Production landing: human required, never performed by Remontoire.
-- Judge: read-only Codex or Claude backend.
+- Judge: read-only Codex or Claude backend, or a native T3 thread.
 - Executor: approved Codex or Claude backend in an isolated worktree.
-- Reviewer: read-only backend distinct from executor when available.
+- Reviewer: read-only backend, from a different lab than the executor when available.
 
 ## Acceptance Tests
 

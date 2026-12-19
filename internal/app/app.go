@@ -331,6 +331,7 @@ func (a *Application) Doctor(ctx context.Context) (DoctorReport, error) {
 		{"ic", a.Config.IntercoreBinary, true}, {"bd", a.Config.BeadsBinary, true},
 		{"git", a.Config.GitBinary, true}, {"bash", a.Config.BashBinary, true},
 		{"codex", a.Config.CodexBinary, true}, {"claude", a.Config.ClaudeBinary, true},
+		{"t3", a.Config.T3Binary, a.Config.usesT3()},
 		{"ockham", a.Config.OckhamBinary, false},
 	} {
 		_, err := lookPath(binary.value)

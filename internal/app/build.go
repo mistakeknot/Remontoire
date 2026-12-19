@@ -25,12 +25,24 @@ func New(cfg Config) (*Application, error) {
 	worktrees := &adapters.GitWorktrees{GitBinary: cfg.GitBinary, Root: cfg.WorktreeRoot, Runner: runner}
 	codex := &harness.Codex{Binary: cfg.CodexBinary, Model: cfg.CodexModel, Runner: runner}
 	claude := &harness.Claude{Binary: cfg.ClaudeBinary, Model: cfg.ClaudeModel, Runner: runner}
+	t3 := &harness.T3{
+		Binary: cfg.T3Binary, Provider: cfg.T3Provider, Model: cfg.T3Model, BaseDir: cfg.T3BaseDir,
+		Options: append([]string(nil), cfg.T3Options...), ProjectDir: cfg.ProjectDir, Runner: runner,
+	}
+	// T3 cannot execute in an isolated worktree, and it reviews only when the
+	// configuration selects and validates it.
 	executors := map[string]cycle.Executor{"codex": codex, "claude": claude}
 	reviewers := map[string]cycle.Reviewer{"codex": codex, "claude": claude}
+	if cfg.usesT3() {
+		reviewers["t3"] = t3
+	}
 	var judge cycle.Judge
-	if strings.EqualFold(cfg.JudgeBackend, "claude") {
+	switch {
+	case strings.EqualFold(cfg.JudgeBackend, "claude"):
 		judge = claude
-	} else {
+	case strings.EqualFold(cfg.JudgeBackend, "t3"):
+		judge = t3
+	default:
 		judge = codex
 	}
 	store := cycle.FileStore{Root: cfg.ArtifactRoot}

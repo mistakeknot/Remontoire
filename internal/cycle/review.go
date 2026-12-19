@@ -339,13 +339,21 @@ func (s *Service) selectReviewer(cycle domain.Cycle) (string, Reviewer, error) {
 		names = append(names, strings.ToLower(name))
 	}
 	sort.Strings(names)
-	if want != "" && want != executor {
+	// A backend that relays to another vendor, such as t3, is not independent
+	// of an executor from that vendor merely because its name differs.
+	independent := func(name string) bool {
+		if relay, ok := s.Reviewers[name].(interface{ Lab() string }); ok && relay.Lab() == executor && executor != "" {
+			return false
+		}
+		return name != executor
+	}
+	if want != "" && independent(want) {
 		if reviewer, ok := s.Reviewers[want]; ok {
 			return want, reviewer, nil
 		}
 	}
 	for _, name := range names {
-		if name != executor {
+		if independent(name) {
 			return name, s.Reviewers[name], nil
 		}
 	}

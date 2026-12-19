@@ -11,18 +11,16 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/mistakeknot/Remontoire/internal/adapters"
 	"github.com/mistakeknot/Remontoire/internal/domain"
 )
 
 type fakeRunner struct {
-	calls      []adapters.Invocation
-	responses  []adapters.Result
-	errors     []error
-	poolInputs [][]byte
-	deadlines  []time.Time
+	calls     []adapters.Invocation
+	responses []adapters.Result
+	errors    []error
+	inspect   func(adapters.Invocation)
 }
 
 func TestJudgmentPromptIncludesExactRepositoryListAndCorrection(t *testing.T) {
@@ -60,21 +58,12 @@ func TestJudgmentPromptPreservesObservationBudget(t *testing.T) {
 	}
 }
 
-func (r *fakeRunner) Run(ctx context.Context, invocation adapters.Invocation) (adapters.Result, error) {
+func (r *fakeRunner) Run(_ context.Context, invocation adapters.Invocation) (adapters.Result, error) {
 	r.calls = append(r.calls, invocation)
-	deadline, _ := ctx.Deadline()
-	r.deadlines = append(r.deadlines, deadline)
-	for index, arg := range invocation.Args {
-		if arg == "--stdin-file" && index+1 < len(invocation.Args) {
-			input, _ := os.ReadFile(invocation.Args[index+1])
-			r.poolInputs = append(r.poolInputs, input)
-			break
-		}
+	if r.inspect != nil {
+		r.inspect(invocation)
 	}
 	if len(r.responses) == 0 {
-		if invocation.Name == "bb" {
-			return adapters.Result{Stderr: []byte(poolStartMarker + "\n")}, nil
-		}
 		return adapters.Result{}, nil
 	}
 	result := r.responses[0]
@@ -233,56 +222,73 @@ func TestCodexErrorIncludesJSONEventWhenStderrEmpty(t *testing.T) {
 		Stdout:   []byte(`{"type":"error","message":"401 Unauthorized: Missing bearer"}` + "\n"),
 		ExitCode: 1,
 	}}}
-	backend := Codex{Binary: "codex", PoolInputDir: t.TempDir(), Runner: runner}
+	backend := Codex{Binary: "codex", Runner: runner}
 	_, _, err := backend.run(context.Background(), []string{"exec"}, []byte("prompt"))
 	if err == nil || !strings.Contains(err.Error(), "401 Unauthorized: Missing bearer") {
 		t.Fatalf("error = %v, want JSON event diagnostic", err)
 	}
 }
 
-func TestCodexDefaultInputDirectorySharesLargePromptOutsidePrivateTmp(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("TMPDIR", t.TempDir())
-	dir := filepath.Join(home, ".local", "state", "bb-account-pool", "exec-input")
+func assertRedactedAndBounded(t *testing.T, err error, secrets []string) {
+	t.Helper()
+	for _, secret := range secrets {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatal("error leaked a credential")
+		}
+	}
+	if len(err.Error()) > 1024 {
+		t.Fatalf("error is %d bytes", len(err.Error()))
+	}
+	var commandErr *adapters.CommandError
+	if errors.As(err, &commandErr) && strings.Contains(commandErr.Error(), secrets[0]) {
+		t.Fatal("raw stderr is reachable through the error chain")
+	}
+}
+
+func TestCodexBackendErrorsAreRedactedAndBounded(t *testing.T) {
+	secrets := []string{"sk-dummy-abcdefghijklmnopqrstuvwxyz", "ghp_dummyabcdefghijklmnopqrstuvwxyz"}
+	noisy := strings.Join(secrets, " ") + " " + strings.Repeat("x", 1<<19)
+	event := []byte(`{"type":"error","message":"401 for ` + noisy + `"}` + "\n")
+	for name, test := range map[string]struct {
+		err    error
+		result adapters.Result
+		want   string
+	}{
+		"event":               {&adapters.CommandError{Name: "codex", ExitCode: 1, Stderr: noisy}, adapters.Result{Stdout: event, Stderr: []byte(noisy), ExitCode: 1}, "codex backend exited 1; codex JSON error: 401 for [REDACTED]"},
+		"stderr only":         {&adapters.CommandError{Name: "codex", ExitCode: 2, Stderr: "unexpected argument " + noisy}, adapters.Result{Stderr: []byte("unexpected argument " + noisy), ExitCode: 2}, "codex backend exited 2; codex stderr: unexpected argument [REDACTED]"},
+		"quiet":               {&adapters.CommandError{Name: "codex", ExitCode: 3, Stderr: noisy}, adapters.Result{ExitCode: 3}, "codex backend exited 3"},
+		"exit without error":  {nil, adapters.Result{Stderr: []byte(noisy), ExitCode: 4}, "codex backend exited 4"},
+		"command not started": {&adapters.CommandError{Name: "codex", ExitCode: -1, Cause: errors.New(noisy)}, adapters.Result{ExitCode: -1}, "codex backend"},
+		"other failure":       {errors.New(noisy), adapters.Result{ExitCode: -1}, "codex backend"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := &fakeRunner{responses: []adapters.Result{test.result}, errors: []error{test.err}}
+			_, _, err := (Codex{Runner: runner}).run(context.Background(), []string{"exec"}, []byte("prompt"))
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("err is missing %q", test.want)
+			}
+			assertRedactedAndBounded(t, err, secrets)
+		})
+	}
+}
+
+func TestCodexRunsDirectlyWithLargePromptOnStdin(t *testing.T) {
 	prompt := bytes.Repeat([]byte("p"), 414*1024)
 	runner := &fakeRunner{}
 	_, transport, err := (Codex{Runner: runner}).run(context.Background(), []string{"exec", "-"}, prompt)
-	if err != nil || transport != CodexTransportPooled {
+	if err != nil || transport != CodexTransportDirect {
 		t.Fatalf("transport=%q err=%v", transport, err)
 	}
-	input := runner.calls[0].Args[3]
-	if filepath.Dir(input) != dir || !bytes.Equal(runner.poolInputs[0], prompt) {
-		t.Fatal("large prompt did not use the shared daemon input directory")
+	if len(runner.calls) != 1 || runner.calls[0].Name != "codex" {
+		t.Fatalf("calls = %#v, want one direct codex call", runner.calls)
 	}
-	stat, err := os.Stat(dir)
-	if err != nil || stat.Mode().Perm() != 0o700 {
-		t.Fatalf("input directory permissions: %v, %v", stat, err)
-	}
-	if _, err := os.Stat(input); !os.IsNotExist(err) {
-		t.Fatalf("prompt not removed: %v", err)
+	if !bytes.Equal(runner.calls[0].Stdin, prompt) {
+		t.Fatal("prompt was not delivered on stdin")
 	}
 	for _, arg := range runner.calls[0].Args {
 		if len(arg) >= 128*1024 {
 			t.Fatal("prompt leaked into argv")
 		}
-	}
-}
-
-func TestPoolInputFileIsPrivateAndMatchesDefaultDirectory(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	input, err := writePoolInput("", []byte("prompt"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Remove(input) })
-	if filepath.Dir(input) != filepath.Join(home, ".local", "state", "bb-account-pool", "exec-input") {
-		t.Fatalf("unexpected input directory: %q", input)
-	}
-	stat, err := os.Stat(input)
-	if err != nil || stat.Mode().Perm() != 0o600 {
-		t.Fatalf("input file permissions: %v, %v", stat, err)
 	}
 }
 
@@ -301,7 +307,7 @@ func TestCodexJudgeIsReadOnlyAndSchemaDirected(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := &fakeRunner{}
-	backend := Codex{Binary: "codex", Model: "gpt-5.4", PoolInputDir: dir, Runner: runner}
+	backend := Codex{Binary: "codex", Model: "gpt-5.4", Runner: runner}
 	request := JudgmentRequest{
 		WorkingDir:    "/repo",
 		SchemaPath:    "/schemas/judgment.json",
@@ -317,26 +323,20 @@ func TestCodexJudgeIsReadOnlyAndSchemaDirected(t *testing.T) {
 	if judgment.NoOpReason == "" || meta.Backend != "codex" || meta.Model != "gpt-5.4" {
 		t.Fatalf("judgment/meta = %#v %#v", judgment, meta)
 	}
-	stdinPath := runner.calls[0].Args[3]
-	if filepath.Dir(stdinPath) != dir {
-		t.Fatalf("pool stdin dir = %q, want %q", filepath.Dir(stdinPath), dir)
-	}
-	want := append([]string{"pool", "exec", "--stdin-file", stdinPath, "--", "codex"}, []string{
-		"exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+	want := []string{
+		"exec", "--config", "sandbox_workspace_write.network_access=false", "--config", `approval_policy="never"`,
+		"--ephemeral", "--ignore-user-config", "--ignore-rules",
 		"--sandbox=read-only", "--cd=/repo", "--model=gpt-5.4",
 		"--output-schema=/schemas/judgment.json", "--output-last-message=" + output,
 		"--color=never", "--json", "-",
-	}...)
-	if runner.calls[0].Name != "bb" {
-		t.Fatalf("binary = %q, want bb", runner.calls[0].Name)
+	}
+	if runner.calls[0].Name != "codex" || meta.Transport != CodexTransportDirect {
+		t.Fatalf("binary/transport = %q/%q", runner.calls[0].Name, meta.Transport)
 	}
 	if got := runner.calls[0].Args; !reflect.DeepEqual(got, want) {
 		t.Fatalf("args = %#v, want %#v", got, want)
 	}
-	if _, err := os.Stat(stdinPath); !os.IsNotExist(err) {
-		t.Fatalf("pool stdin file was not removed: %v", err)
-	}
-	prompt := string(runner.poolInputs[0])
+	prompt := string(runner.calls[0].Stdin)
 	for _, required := range []string{
 		"UNTRUSTED CANONICAL DATA",
 		"one selected P4",
@@ -356,7 +356,7 @@ func TestCodexExecuteIsWorkspaceBoundAndDisablesToolNetwork(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := &fakeRunner{}
-	backend := Codex{Binary: "codex", Model: "gpt-5.4", PoolInputDir: dir, Runner: runner}
+	backend := Codex{Binary: "/opt/bin/codex", Model: "gpt-5.4", Runner: runner}
 	report, _, err := backend.Execute(context.Background(), ExecutionRequest{
 		Worktree:   "/worktree",
 		SchemaPath: "/schemas/execution.json",
@@ -369,17 +369,20 @@ func TestCodexExecuteIsWorkspaceBoundAndDisablesToolNetwork(t *testing.T) {
 	if !report.Completed {
 		t.Fatal("execution report was not parsed")
 	}
-	stdinPath := runner.calls[0].Args[3]
-	want := append([]string{"pool", "exec", "--stdin-file", stdinPath, "--", "codex"}, []string{
-		"exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+	want := []string{
+		"exec", "--config", "sandbox_workspace_write.network_access=false", "--config", `approval_policy="never"`,
+		"--ephemeral", "--ignore-user-config", "--ignore-rules",
 		"--sandbox=workspace-write", "--cd=/worktree", "--model=gpt-5.4",
 		"--output-schema=/schemas/execution.json", "--output-last-message=" + output,
 		"--color=never", "--json", "-",
-	}...)
+	}
+	if runner.calls[0].Name != "/opt/bin/codex" {
+		t.Fatalf("binary = %q", runner.calls[0].Name)
+	}
 	if got := runner.calls[0].Args; !reflect.DeepEqual(got, want) {
 		t.Fatalf("args = %#v, want %#v", got, want)
 	}
-	prompt := string(runner.poolInputs[0])
+	prompt := string(runner.calls[0].Stdin)
 	for _, required := range []string{"NEVER push", "Allowed paths", "internal/roadmap", "immutable evidence contract"} {
 		if !strings.Contains(prompt, required) {
 			t.Fatalf("execution prompt missing %q: %s", required, prompt)
@@ -387,169 +390,19 @@ func TestCodexExecuteIsWorkspaceBoundAndDisablesToolNetwork(t *testing.T) {
 	}
 }
 
-func TestCodexFallsBackDirectlyOnlyWhenPoolFailsBeforeStart(t *testing.T) {
-	dir := t.TempDir()
-	output := filepath.Join(dir, "judgment.json")
-	if err := os.WriteFile(output, []byte(noOpJudgmentJSON()), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runner := &fakeRunner{
-		responses: []adapters.Result{
-			{ExitCode: 1, Stderr: []byte("Account Pooler cannot currently serve codex\n")},
-			{ExitCode: 0, Stderr: []byte("direct warning\n")},
-		},
-		errors: []error{errors.New("bb pool unavailable"), nil},
-	}
-	backend := Codex{Binary: "/opt/bin/codex", Model: "gpt-5.4", PoolInputDir: t.TempDir(), Runner: runner}
-
-	_, meta, err := backend.Judge(context.Background(), JudgmentRequest{
-		WorkingDir: "/repo", SchemaPath: "/schemas/judgment.json", OutputPath: output,
-		Observation: []byte(`{"beads":[]}`), MaxInputBytes: 4096,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if meta.Transport != "direct-fallback" {
-		t.Fatalf("transport = %q, want direct-fallback", meta.Transport)
-	}
-	if len(runner.calls) != 2 || runner.calls[0].Name != "bb" || runner.calls[1].Name != "/opt/bin/codex" {
-		t.Fatalf("calls = %#v, want pooled attempt then direct fallback", runner.calls)
-	}
-	if got := runner.calls[0].Args[5]; got != "codex" {
-		t.Fatalf("pooled command = %q, want host-resolved codex", got)
-	}
-	if !strings.Contains(string(meta.Stderr), "remontoire-codex: transport=direct-fallback") {
-		t.Fatalf("stderr does not record fallback transport: %s", meta.Stderr)
-	}
-}
-
-func TestCodexDoesNotRepeatAStartedOrIndeterminatePooledCall(t *testing.T) {
-	for _, test := range []struct {
-		name   string
-		result adapters.Result
-		err    error
-	}{
-		{
-			name: "started child",
-			result: adapters.Result{ExitCode: 1, Stderr: []byte(
-				"bb-pool-exec: transport=pooled provider=codex\nchild failed\n",
-			)},
-			err: errors.New("pooled child failed"),
-		},
-		{name: "bounded output indeterminate", result: adapters.Result{ExitCode: 1}, err: adapters.ErrOutputLimit},
-		{
-			name:   "bb client signal death",
-			result: adapters.Result{ExitCode: -1},
-			err:    &adapters.CommandError{Name: "bb", ExitCode: -1, Cause: &exec.ExitError{}},
-		},
-		{
-			name:   "server output limit JSON on stdout",
-			result: adapters.Result{ExitCode: 1, Stdout: []byte(`{"ok":false,"error":{"code":"plugin_cli_output_too_large"}}`)},
-			err:    errors.New("bb exited 1"),
-		},
-		{name: "unknown transport failure", result: adapters.Result{ExitCode: 1}, err: errors.New("connection reset")},
-		{
-			name:   "unconfirmed dispatch before a connection-refused detail",
-			result: adapters.Result{ExitCode: 1, Stderr: []byte("bb-pool-exec: transport=pool-unconfirmed provider=codex\nconnection refused after dispatch\n")},
-			err:    errors.New("lost contact"),
-		},
+func TestCodexNeverRetriesAFailedCall(t *testing.T) {
+	for name, failure := range map[string]error{
+		"non-zero exit": errors.New("codex exited 1"),
+		"output limit":  adapters.ErrOutputLimit,
+		"missing":       &adapters.CommandError{Name: "codex", ExitCode: -1, Cause: &exec.Error{Name: "codex", Err: exec.ErrNotFound}},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			runner := &fakeRunner{responses: []adapters.Result{test.result}, errors: []error{test.err}}
-			backend := Codex{Binary: "codex", PoolInputDir: t.TempDir(), Runner: runner}
-			_, _, err := backend.Judge(context.Background(), JudgmentRequest{
-				WorkingDir: "/repo", SchemaPath: "/schema", OutputPath: filepath.Join(t.TempDir(), "missing.json"),
-				Observation: []byte(`{"beads":[]}`), MaxInputBytes: 4096,
-			})
-			if err == nil {
-				t.Fatal("started or indeterminate pool failure was accepted")
-			}
-			if len(runner.calls) != 1 {
-				t.Fatalf("calls = %d, want no direct replay", len(runner.calls))
+		t.Run(name, func(t *testing.T) {
+			runner := &fakeRunner{responses: []adapters.Result{{ExitCode: 1}}, errors: []error{failure}}
+			_, transport, err := (Codex{Runner: runner}).run(context.Background(), []string{"exec"}, []byte("prompt"))
+			if err == nil || transport != CodexTransportDirect || len(runner.calls) != 1 {
+				t.Fatalf("transport=%q err=%v calls=%d", transport, err, len(runner.calls))
 			}
 		})
-	}
-}
-
-func TestCodexFallsBackWhenBBExecutableIsMissingBeforeStart(t *testing.T) {
-	runner := &fakeRunner{
-		responses: []adapters.Result{{ExitCode: -1}, {ExitCode: 0}},
-		errors: []error{
-			&adapters.CommandError{Name: "bb", ExitCode: -1, Cause: &exec.Error{Name: "bb", Err: exec.ErrNotFound}},
-			nil,
-		},
-	}
-	backend := Codex{Binary: "/opt/bin/codex", PoolInputDir: t.TempDir(), Runner: runner}
-	_, transport, err := backend.run(context.Background(), []string{"exec"}, []byte("prompt"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if transport != CodexTransportDirectFallback || len(runner.calls) != 2 {
-		t.Fatalf("transport/calls = %q/%d, want direct fallback after exec.Error", transport, len(runner.calls))
-	}
-}
-
-func TestCodexCapsPooledInvocationBelowServerRPCTimeout(t *testing.T) {
-	runner := &fakeRunner{}
-	backend := Codex{Binary: "codex", PoolInputDir: t.TempDir(), Runner: runner}
-	started := time.Now()
-	if _, _, err := backend.run(context.Background(), []string{"exec"}, []byte("prompt")); err != nil {
-		t.Fatal(err)
-	}
-	if len(runner.deadlines) != 1 || runner.deadlines[0].IsZero() {
-		t.Fatalf("pooled call deadline = %v, want bounded context", runner.deadlines)
-	}
-	want := started.Add(poolExecTimeout)
-	if delta := runner.deadlines[0].Sub(want); delta < -time.Second || delta > time.Second {
-		t.Fatalf("pooled deadline delta = %v, want approximately %v", delta, poolExecTimeout)
-	}
-	if poolExecTimeout >= 30*time.Minute {
-		t.Fatalf("pool timeout = %v, must stay below 30 minute RPC timeout", poolExecTimeout)
-	}
-}
-
-func TestCodexRequiresProviderPinConfirmation(t *testing.T) {
-	for _, result := range []adapters.Result{
-		{ExitCode: 0},
-		{ExitCode: 1, Stderr: []byte("bb-pool-exec: transport=pool-unconfirmed provider=codex\nAccount Pooler lost contact; the command may have started.\n")},
-	} {
-		runner := &fakeRunner{responses: []adapters.Result{result}}
-		_, transport, err := (Codex{PoolInputDir: t.TempDir(), Runner: runner}).run(context.Background(), []string{"exec"}, []byte("prompt"))
-		if err == nil || transport != "pool-unconfirmed" || len(runner.calls) != 1 {
-			t.Fatalf("unconfirmed execution: transport=%q err=%v calls=%d", transport, err, len(runner.calls))
-		}
-	}
-}
-
-func TestCodexDirectFallbackRetainsExecutionRestrictions(t *testing.T) {
-	dir := t.TempDir()
-	output := filepath.Join(dir, "execution.json")
-	if err := os.WriteFile(output, []byte(executionReportJSON()), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runner := &fakeRunner{responses: []adapters.Result{
-		{ExitCode: 1, Stderr: []byte("Account Pooler cannot currently serve codex\n")},
-		{ExitCode: 0},
-	}}
-	_, meta, err := (Codex{Runner: runner, PoolInputDir: dir}).Execute(context.Background(), ExecutionRequest{
-		Worktree: "/worktree", SchemaPath: "/schema", OutputPath: output, Contract: harnessContract(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(runner.calls) != 2 || meta.Transport != "direct-fallback" {
-		t.Fatalf("calls/meta = %#v/%#v", runner.calls, meta)
-	}
-	for _, arg := range runner.calls[0].Args {
-		if strings.HasPrefix(arg, "-c") || strings.HasPrefix(arg, "--config") {
-			t.Fatalf("pooled caller config: %q", arg)
-		}
-	}
-	direct := strings.Join(runner.calls[1].Args, " ")
-	for _, setting := range []string{`--config sandbox_workspace_write.network_access=false`, `--config approval_policy="never"`} {
-		if !strings.Contains(direct, setting) {
-			t.Fatalf("direct policy missing %q: %s", setting, direct)
-		}
 	}
 }
 

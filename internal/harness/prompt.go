@@ -56,7 +56,7 @@ func boundedJudgmentPrompt(request JudgmentRequest, sanitized []byte) (string, e
 	limit += 128 << 10 // Space for policy, repository paths, and correction data.
 	if limit > 8<<20 {
 		limit = 8 << 20
-	} // bb pool exec stdin-file limit.
+	} // Upper bound on any single prompt.
 	if len(prompt) > limit {
 		return "", fmt.Errorf("judgment prompt is %d bytes, limit is %d", len(prompt), limit)
 	}

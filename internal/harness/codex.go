@@ -9,10 +9,7 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/mistakeknot/Remontoire/internal/adapters"
 	"github.com/mistakeknot/Remontoire/internal/domain"
@@ -20,19 +17,19 @@ import (
 )
 
 type Codex struct {
-	Binary       string
-	Model        string
-	PoolInputDir string
-	Runner       adapters.Runner
+	Binary string
+	Model  string
+	Runner adapters.Runner
 }
 
+// CodexTransportDirect is the only transport new calls record. The other values
+// are retained because historical cycle receipts carry them; they come from the
+// retired BB pool execution path and must keep decoding and replaying.
 const (
+	CodexTransportDirect          = "direct"
 	CodexTransportPooled          = "pooled"
 	CodexTransportPoolUnconfirmed = "pool-unconfirmed"
 	CodexTransportDirectFallback  = "direct-fallback"
-	poolStartMarker               = "bb-pool-exec: transport=pooled provider=codex"
-	poolUnconfirmedMarker         = "bb-pool-exec: transport=pool-unconfirmed provider=codex"
-	poolExecTimeout               = 29 * time.Minute
 )
 
 func (c Codex) Name() string { return "codex" }
@@ -126,8 +123,15 @@ func (c Codex) Review(ctx context.Context, request ReviewRequest) (domain.Review
 	return review, meta, nil
 }
 
+// baseArgs keeps every call isolated from operator configuration and forbids
+// approval prompts and sandbox network access.
 func (c Codex) baseArgs(sandbox, dir string) []string {
-	args := []string{"exec", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--sandbox=" + sandbox, "--cd=" + dir}
+	args := []string{
+		"exec",
+		"--config", "sandbox_workspace_write.network_access=false",
+		"--config", `approval_policy="never"`,
+		"--ephemeral", "--ignore-user-config", "--ignore-rules", "--sandbox=" + sandbox, "--cd=" + dir,
+	}
 	if c.Model != "" {
 		args = append(args, "--model="+c.Model)
 	}
@@ -147,121 +151,22 @@ func (c Codex) run(ctx context.Context, args []string, stdin []byte) (adapters.R
 		return adapters.Result{}, "", fmt.Errorf("codex environment: %w", err)
 	}
 	defer cleanup()
-	// The pool CLI derives caller cwd from its process, independently of the
-	// provider's --cd workspace. Do not substitute PWD or a configured repo.
-	callerDir, err := os.Getwd()
-	if err != nil {
-		return adapters.Result{}, "", fmt.Errorf("codex caller directory: %w", err)
-	}
-	stdinPath, err := writePoolInput(c.PoolInputDir, stdin)
-	if err != nil {
-		return adapters.Result{}, "", fmt.Errorf("codex pool input: %w", err)
-	}
-	defer os.Remove(stdinPath)
-	poolArgs := []string{"pool", "exec", "--stdin-file", stdinPath, "--", "codex"}
-	poolArgs = append(poolArgs, args...)
-	poolCtx, cancelPool := context.WithTimeout(ctx, poolExecTimeout)
-	result, poolErr := c.Runner.Run(poolCtx, adapters.Invocation{
-		Name: "bb", Args: poolArgs, Dir: callerDir, Env: poolEnvironment(environment), MaxOutputBytes: 8 << 20,
+	result, err := c.Runner.Run(ctx, adapters.Invocation{
+		Name: binary, Args: args, Stdin: stdin, Env: environment, MaxOutputBytes: 8 << 20,
 	})
-	cancelPool()
-	transport := CodexTransportPoolUnconfirmed
-	if bytes.HasPrefix(result.Stderr, []byte(poolStartMarker+"\n")) {
-		transport = CodexTransportPooled
-	}
-	if poolErr == nil && result.ExitCode == 0 {
-		if transport != CodexTransportPooled {
-			return result, transport, fmt.Errorf("codex pool did not confirm its provider pin; command will not be replayed")
-		}
-		return result, transport, nil
-	}
-	if poolMayHaveStarted(ctx, result, poolErr) {
-		if poolErr != nil {
-			return result, transport, fmt.Errorf("codex pooled backend: %w%s", poolErr, codexErrorDetail(result))
-		}
-		return result, transport, fmt.Errorf("codex pooled backend exited %d%s", result.ExitCode, codexErrorDetail(result))
-	}
-	directArgs := append([]string{}, args...)
-	if len(directArgs) > 0 && directArgs[0] == "exec" {
-		directArgs = append([]string{"exec", "--config", "sandbox_workspace_write.network_access=false", "--config", `approval_policy="never"`}, directArgs[1:]...)
-	}
-	result, err = c.Runner.Run(ctx, adapters.Invocation{
-		Name: binary, Args: directArgs, Stdin: stdin, Env: environment, MaxOutputBytes: 8 << 20,
-	})
-	result.Stderr = append([]byte("remontoire-codex: transport=direct-fallback\n"), result.Stderr...)
 	if err != nil {
-		return result, CodexTransportDirectFallback, fmt.Errorf("codex backend: %w%s", err, codexErrorDetail(result))
+		// A CommandError with an exit status quotes all of stderr, so report
+		// only the status and the bounded detail.
+		var commandErr *adapters.CommandError
+		if errors.As(err, &commandErr) && commandErr.ExitCode >= 0 {
+			return result, CodexTransportDirect, fmt.Errorf("codex backend exited %d%s", commandErr.ExitCode, codexErrorDetail(result))
+		}
+		return result, CodexTransportDirect, backendError("codex", err, codexErrorDetail(result))
 	}
 	if result.ExitCode != 0 {
-		return result, CodexTransportDirectFallback, fmt.Errorf("codex backend exited %d%s", result.ExitCode, codexErrorDetail(result))
+		return result, CodexTransportDirect, fmt.Errorf("codex backend exited %d%s", result.ExitCode, codexErrorDetail(result))
 	}
-	return result, CodexTransportDirectFallback, nil
-}
-
-func writePoolInput(dir string, stdin []byte) (string, error) {
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		dir = filepath.Join(home, ".local", "state", "bb-account-pool", "exec-input")
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
-	}
-	file, err := os.CreateTemp(dir, ".remontoire-codex-input-")
-	if err != nil {
-		return "", err
-	}
-	path := file.Name()
-	ok := false
-	defer func() {
-		_ = file.Close()
-		if !ok {
-			_ = os.Remove(path)
-		}
-	}()
-	if err := file.Chmod(0o600); err != nil {
-		return "", err
-	}
-	if _, err := file.Write(stdin); err != nil {
-		return "", err
-	}
-	if err := file.Close(); err != nil {
-		return "", err
-	}
-	ok = true
-	return path, nil
-}
-
-func poolMayHaveStarted(ctx context.Context, result adapters.Result, err error) bool {
-	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, adapters.ErrOutputLimit) {
-		return true
-	}
-	output := strings.ToLower(string(result.Stdout) + "\n" + string(result.Stderr))
-	if strings.Contains(output, poolStartMarker) ||
-		strings.Contains(output, poolUnconfirmedMarker) ||
-		strings.Contains(output, "plugin_cli_output_too_large") ||
-		strings.Contains(output, "plugin cli output") && strings.Contains(output, "large") {
-		return true
-	}
-	var execError *exec.Error
-	if errors.As(err, &execError) || errors.Is(err, exec.ErrNotFound) {
-		return false
-	}
-	for _, knownPreStart := range []string{
-		"account pooler cannot currently serve codex",
-		"account pooler could not reach its command runner",
-		"no primary enrolled host",
-		"unknown command 'pool'",
-		"econnrefused",
-		"connection refused",
-	} {
-		if strings.Contains(output, knownPreStart) {
-			return false
-		}
-	}
-	return true
+	return result, CodexTransportDirect, nil
 }
 
 func codexErrorDetail(result adapters.Result) string {
@@ -277,17 +182,14 @@ func codexErrorDetail(result adapters.Result) string {
 			message = event.Message
 		}
 	}
-	for _, pattern := range sensitiveValue {
-		message = pattern.ReplaceAllString(message, "[REDACTED]")
+	if message = errorText(message, maxErrorDetail); message != "" {
+		return "; codex JSON error: " + message
 	}
-	message = strings.TrimSpace(message)
-	if len(message) > 500 {
-		message = message[:500]
+	// Failures such as a rejected flag reach stderr only.
+	if message = errorText(string(result.Stderr), maxErrorDetail); message != "" {
+		return "; codex stderr: " + message
 	}
-	if message == "" {
-		return ""
-	}
-	return "; codex JSON error: " + message
+	return ""
 }
 
 func decodeFile(path string, target any) error {
