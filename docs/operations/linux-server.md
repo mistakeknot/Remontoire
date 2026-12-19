@@ -81,6 +81,14 @@ Know these limits before selecting it (T3 CLI 0.1.17):
   returns. The thread must be allowed to read it, outside its project root. A
   killed Remontoire process can leave the file behind, and a thread still running
   after the CLI returns can no longer read it.
+- By default T3 rejects an `--output-schema` that uses the regular-expression
+  keyword `pattern`, or that is over 32,000 characters. When a schema uses
+  `pattern`, `t3` passes a temporary copy without it, staged in the cycle
+  directory and removed when the CLI returns. The 64-hex digest pattern becomes
+  `minLength` and `maxLength` 64, and Remontoire itself still checks each digest
+  against the value it recorded: review `contract_hash` and judgment evidence
+  after the run, review evidence at compounding. The files in `schemas/` do not
+  change. A schema that uses `patternProperties` is refused.
 - `t3` does not execute. It cannot be confined to an isolated worktree, so it is
   not registered as an executor and its execution call always fails.
 - Interrupting Remontoire stops the waiting CLI, not the T3 thread. Stop the

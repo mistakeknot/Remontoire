@@ -43,9 +43,18 @@ func t3Fixture(runner *fakeRunner) T3 {
 	return T3{Provider: "claudeAgent", Model: "claude-sonnet-5-5", Runner: runner}
 }
 
+// t3PlainSchema is a schema that T3 accepts as it is, so it is passed by path.
+var t3PlainSchema = func() string {
+	path, err := filepath.Abs(filepath.Join("testdata", "t3-plain-schema.json"))
+	if err != nil {
+		panic(err)
+	}
+	return path
+}()
+
 func judgmentRequest(dir string) JudgmentRequest {
 	return JudgmentRequest{
-		WorkingDir: "/repo", SchemaPath: "/schemas/judgment.json",
+		WorkingDir: "/repo", SchemaPath: t3PlainSchema,
 		OutputPath:  filepath.Join(dir, "judgment.json"),
 		Observation: []byte(`{"beads":[]}`), MaxInputBytes: 4096,
 	}
@@ -75,7 +84,7 @@ func TestT3JudgeSendsPromptOnStdinAndWritesOutput(t *testing.T) {
 		"thread", "start", "--base-dir", "/srv/t3", "--title", "Remontoire judgment",
 		"--provider", "claudeAgent", "--model", "claude-sonnet-5-5",
 		"--option", "effort=high", "--option", "fast=false",
-		"--output-schema", "/schemas/judgment.json", "--wait", "--json", "/repo", "-",
+		"--output-schema", t3PlainSchema, "--wait", "--json", "/repo", "-",
 	}
 	call := runner.calls[0]
 	if call.Name != "t3" || !reflect.DeepEqual(call.Args, want) {
@@ -166,7 +175,7 @@ func TestT3Review(t *testing.T) {
 	runner := &fakeRunner{responses: []adapters.Result{t3Completed(t, json.RawMessage(reviewJSON()))}}
 	output := filepath.Join(t.TempDir(), "review.json")
 	review, meta, err := t3Fixture(runner).Review(context.Background(), ReviewRequest{
-		WorkingDir: "/repo", SchemaPath: "/schemas/review.json", OutputPath: output,
+		WorkingDir: "/repo", SchemaPath: t3PlainSchema, OutputPath: output,
 		Contract: harnessContract(), ContractHash: strings.Repeat("a", 64),
 		Material: []byte(`{"measurement":1}`), MaxInputBytes: 4096,
 	})
@@ -192,7 +201,7 @@ func TestT3ReviewStartsInTheProjectDirectory(t *testing.T) {
 			backend := t3Fixture(runner)
 			backend.ProjectDir = test.projectDir
 			_, _, err := backend.Review(context.Background(), ReviewRequest{
-				WorkingDir: "/worktrees/cycle", SchemaPath: "/schemas/review.json",
+				WorkingDir: "/worktrees/cycle", SchemaPath: t3PlainSchema,
 				Contract: harnessContract(), ContractHash: strings.Repeat("a", 64),
 				Material: []byte(`{"measurement":1}`), MaxInputBytes: 4096,
 			})
@@ -211,7 +220,7 @@ func TestT3ReviewOfAnotherContractWritesNoOutput(t *testing.T) {
 	runner := &fakeRunner{responses: []adapters.Result{t3Completed(t, json.RawMessage(reviewJSON()))}}
 	output := filepath.Join(t.TempDir(), "review.json")
 	_, _, err := t3Fixture(runner).Review(context.Background(), ReviewRequest{
-		WorkingDir: "/repo", SchemaPath: "/schemas/review.json", OutputPath: output,
+		WorkingDir: "/repo", SchemaPath: t3PlainSchema, OutputPath: output,
 		Contract: harnessContract(), ContractHash: strings.Repeat("b", 64),
 		Material: []byte(`{"measurement":1}`), MaxInputBytes: 4096,
 	})
@@ -618,7 +627,7 @@ func TestT3ReviewStagesOversizedMaterial(t *testing.T) {
 			output := filepath.Join(t.TempDir(), "review.json")
 
 			_, _, err := t3Fixture(runner).Review(context.Background(), ReviewRequest{
-				WorkingDir: "/repo", SchemaPath: "/schemas/review.json", OutputPath: output,
+				WorkingDir: "/repo", SchemaPath: t3PlainSchema, OutputPath: output,
 				Contract: harnessContract(), ContractHash: strings.Repeat("a", 64),
 				Material: largeT3Input(t), MaxInputBytes: 1 << 20,
 			})
@@ -658,7 +667,7 @@ func TestT3SmallInputsStayInline(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, _, err := t3Fixture(runner).Review(context.Background(), ReviewRequest{
-		WorkingDir: "/repo", SchemaPath: "/schemas/review.json", OutputPath: filepath.Join(dir, "review.json"),
+		WorkingDir: "/repo", SchemaPath: t3PlainSchema, OutputPath: filepath.Join(dir, "review.json"),
 		Contract: harnessContract(), ContractHash: strings.Repeat("a", 64),
 		Material: []byte(`{"measurement":1}`), MaxInputBytes: 4096,
 	}); err != nil {
@@ -667,7 +676,7 @@ func TestT3SmallInputsStayInline(t *testing.T) {
 	if want := t3ReadOnlyNotice + judgmentPrompt([]byte(`{"beads":[]}`), nil, nil); len(messages) != 2 || messages[0] != want {
 		t.Fatalf("judgment message = %q", messages)
 	}
-	prompt, err := reviewPrompt(ReviewRequest{Contract: harnessContract(), ContractHash: strings.Repeat("a", 64)}, []byte(`{"measurement":1}`))
+	prompt, err := t3ReviewPrompt(ReviewRequest{Contract: harnessContract(), ContractHash: strings.Repeat("a", 64)}, []byte(`{"measurement":1}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -803,6 +812,8 @@ func checkSchema(schema map[string]any, value any, path string) error {
 			ok = !isString || regexp.MustCompile(rule.(string)).MatchString(text)
 		case "minLength":
 			ok = !isString || float64(utf8.RuneCountInString(text)) >= rule.(float64)
+		case "maxLength":
+			ok = !isString || float64(utf8.RuneCountInString(text)) <= rule.(float64)
 		case "minimum":
 			ok = !isNumber || number >= rule.(float64)
 		case "maximum":
@@ -867,6 +878,26 @@ func checkPublishedSchema(t *testing.T, name, document string) error {
 	return checkSchema(schema, value, "$")
 }
 
+// checkPreparedSchema checks a document against the copy of a published schema
+// that T3 receives.
+func checkPreparedSchema(t *testing.T, name, document string) error {
+	t.Helper()
+	file, remove, err := t3SchemaFile(t.TempDir(), filepath.Join("..", "..", "schemas", name), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remove()
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var value any
+	if err := json.Unmarshal([]byte(document), &value); err != nil {
+		t.Fatal(err)
+	}
+	return checkSchema(decodeObject(t, data), value, "$")
+}
+
 func TestT3SchemaCheckRejectsInvalidAnswers(t *testing.T) {
 	if err := checkPublishedSchema(t, "review-v1.json", reviewJSON()); err != nil {
 		t.Fatal(err)
@@ -917,6 +948,9 @@ func TestT3UnreadableObservationAnswerIsSchemaValidAndRejected(t *testing.T) {
 	if err := checkPublishedSchema(t, "judgment-v1.json", answer); err != nil {
 		t.Fatalf("answer %s: %v", answer, err)
 	}
+	if err := checkPreparedSchema(t, "judgment-v1.json", answer); err != nil {
+		t.Fatalf("answer %s: %v", answer, err)
+	}
 	if _, err := os.Stat(request.OutputPath); !os.IsNotExist(err) {
 		t.Fatalf("unreadable answer left an output artifact: %v", err)
 	}
@@ -936,7 +970,7 @@ func TestT3UnreadableMaterialAnswerIsSchemaValidAndRejected(t *testing.T) {
 			output := filepath.Join(t.TempDir(), "review.json")
 
 			_, _, err := t3Fixture(runner).Review(context.Background(), ReviewRequest{
-				WorkingDir: "/repo", SchemaPath: "/schemas/review.json", OutputPath: output,
+				WorkingDir: "/repo", SchemaPath: t3PlainSchema, OutputPath: output,
 				Contract: harnessContract(), ContractHash: test.contractHash,
 				Material: largeT3Input(t), MaxInputBytes: 1 << 20,
 			})
@@ -944,6 +978,9 @@ func TestT3UnreadableMaterialAnswerIsSchemaValidAndRejected(t *testing.T) {
 				t.Fatalf("err = %v", err)
 			}
 			if err := checkPublishedSchema(t, "review-v1.json", answer); err != nil {
+				t.Fatalf("answer %s: %v", answer, err)
+			}
+			if err := checkPreparedSchema(t, "review-v1.json", answer); err != nil {
 				t.Fatalf("answer %s: %v", answer, err)
 			}
 			var review domain.Review
@@ -979,7 +1016,7 @@ func TestT3DispatchEnforcesTheHardLimitExactly(t *testing.T) {
 			runner := &fakeRunner{responses: []adapters.Result{t3Completed(t, json.RawMessage(noOpJudgmentJSON()))}}
 			var judgment domain.Judgment
 			_, err := t3Fixture(runner).dispatch(context.Background(), t3Call{
-				title: "Remontoire judgment", dir: "/repo", schemaPath: "/schemas/judgment.json",
+				title: "Remontoire judgment", dir: "/repo", schemaPath: t3PlainSchema,
 				prompt: strings.Repeat("x", test.size),
 			}, &judgment)
 			calls := 1
@@ -1001,7 +1038,7 @@ func TestT3ReviewRefusesAMessageOverTheHardLimit(t *testing.T) {
 			contract.Hypothesis = strings.Repeat("h", t3HardMessageLimitBytes)
 			output := filepath.Join(t.TempDir(), "review.json")
 			_, _, err := t3Fixture(runner).Review(context.Background(), ReviewRequest{
-				WorkingDir: "/repo", SchemaPath: "/schemas/review.json", OutputPath: output,
+				WorkingDir: "/repo", SchemaPath: t3PlainSchema, OutputPath: output,
 				Contract: contract, ContractHash: strings.Repeat("a", 64),
 				Material: material, MaxInputBytes: 1 << 20,
 			})
@@ -1037,7 +1074,7 @@ func TestT3ChecksStaticConfigurationBeforeStaging(t *testing.T) {
 
 			_, _, judgeErr := backend.Judge(context.Background(), request)
 			_, _, reviewErr := backend.Review(context.Background(), ReviewRequest{
-				WorkingDir: test.workDir, SchemaPath: "/schemas/review.json", OutputPath: filepath.Join(missing, "review.json"),
+				WorkingDir: test.workDir, SchemaPath: t3PlainSchema, OutputPath: filepath.Join(missing, "review.json"),
 				Contract: harnessContract(), ContractHash: strings.Repeat("a", 64),
 				Material: largeT3Input(t), MaxInputBytes: 1 << 20,
 			})
@@ -1050,5 +1087,274 @@ func TestT3ChecksStaticConfigurationBeforeStaging(t *testing.T) {
 				t.Errorf("calls = %d", len(runner.calls))
 			}
 		})
+	}
+}
+
+func decodeObject(t *testing.T, data []byte) map[string]any {
+	t.Helper()
+	var object map[string]any
+	if err := json.Unmarshal(data, &object); err != nil {
+		t.Fatalf("decode %s: %v", data, err)
+	}
+	return object
+}
+
+// schemaSent is what one dispatch passed as --output-schema.
+type schemaSent struct {
+	path string
+	data []byte
+	mode os.FileMode
+}
+
+func inspectSchema(sent *schemaSent) func(adapters.Invocation) {
+	return func(invocation adapters.Invocation) {
+		index := slices.Index(invocation.Args, "--output-schema")
+		if index < 0 {
+			return
+		}
+		sent.path = invocation.Args[index+1]
+		sent.data, _ = os.ReadFile(sent.path)
+		if info, err := os.Stat(sent.path); err == nil {
+			sent.mode = info.Mode().Perm()
+		}
+	}
+}
+
+func TestT3SendsPatternFreeCopiesOfThePublishedSchemas(t *testing.T) {
+	for name, test := range map[string]struct {
+		file    string
+		digests [][]string
+		answer  string
+		run     func(backend T3, schemaPath string, schemaJSON []byte, output string) error
+	}{
+		"judgment": {
+			"judgment-v1.json",
+			[][]string{{"$defs", "evidence", "properties", "digest"}},
+			noOpJudgmentJSON(),
+			func(backend T3, schemaPath string, schemaJSON []byte, output string) error {
+				request := judgmentRequest(filepath.Dir(output))
+				request.SchemaPath, request.SchemaJSON, request.OutputPath = schemaPath, schemaJSON, output
+				_, _, err := backend.Judge(context.Background(), request)
+				return err
+			},
+		},
+		"review": {
+			"review-v1.json",
+			[][]string{{"properties", "contract_hash"}, {"properties", "evidence", "items", "properties", "digest"}},
+			reviewJSON(),
+			func(backend T3, schemaPath string, schemaJSON []byte, output string) error {
+				_, _, err := backend.Review(context.Background(), ReviewRequest{
+					WorkingDir: "/repo", SchemaPath: schemaPath, SchemaJSON: schemaJSON, OutputPath: output,
+					Contract: harnessContract(), ContractHash: strings.Repeat("a", 64),
+					Material: []byte(`{"measurement":1}`), MaxInputBytes: 4096,
+				})
+				return err
+			},
+		},
+	} {
+		published := filepath.Join("..", "..", "schemas", test.file)
+		canonical, err := os.ReadFile(published)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The expected copy differs from the published schema only at the digests.
+		want := decodeObject(t, canonical)
+		for _, keys := range test.digests {
+			digest := want
+			for _, key := range keys {
+				digest = digest[key].(map[string]any)
+			}
+			if digest["pattern"] != "^[0-9a-fA-F]{64}$" {
+				t.Fatalf("%s %v = %#v, want the digest pattern", test.file, keys, digest)
+			}
+			delete(digest, "pattern")
+			digest["minLength"], digest["maxLength"] = float64(64), float64(64)
+		}
+		for source, input := range map[string]struct {
+			path   string
+			inline []byte
+		}{"path": {published, nil}, "inline": {"", canonical}} {
+			t.Run(name+" by "+source, func(t *testing.T) {
+				var sent schemaSent
+				runner := &fakeRunner{responses: []adapters.Result{t3Completed(t, json.RawMessage(test.answer))}, inspect: inspectSchema(&sent)}
+				output := filepath.Join(t.TempDir(), name+".json")
+
+				if err := test.run(t3Fixture(runner), input.path, input.inline, output); err != nil {
+					t.Fatal(err)
+				}
+				if sent.path == published || filepath.Dir(sent.path) != filepath.Dir(output) || sent.mode != 0o600 {
+					t.Fatalf("schema path = %q mode = %v, output = %q", sent.path, sent.mode, output)
+				}
+				if got := decodeObject(t, sent.data); !reflect.DeepEqual(got, want) {
+					t.Fatalf("schema = %s", sent.data)
+				}
+				if strings.Contains(string(sent.data), `"pattern`) || len(sent.data) > t3MaxOutputSchemaBytes {
+					t.Fatalf("schema is %d bytes: %s", len(sent.data), sent.data)
+				}
+				assertNothingStaged(t, filepath.Dir(output))
+				if after, err := os.ReadFile(published); err != nil || string(after) != string(canonical) {
+					t.Fatalf("published schema changed: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestPrepareT3SchemaRemovesOnlyPatternKeywords(t *testing.T) {
+	digest := `"^[0-9a-fA-F]{64}$"`
+	for name, test := range map[string]struct{ schema, want string }{
+		"names and values called pattern": {
+			`{"properties":{"pattern":{"type":"string","pattern":"^a$"},"patternProperties":{"type":"string"}},` +
+				`"$defs":{"pattern":{"pattern":` + digest + `}},"definitions":{"patternProperties":{"type":"string"}},` +
+				`"dependentSchemas":{"pattern":{"type":"object"}},"required":["pattern"],` +
+				`"const":{"pattern":1},"enum":[{"pattern":1}],"default":{"patternProperties":1},"examples":[{"pattern":1}]}`,
+			`{"properties":{"pattern":{"type":"string"},"patternProperties":{"type":"string"}},` +
+				`"$defs":{"pattern":{"minLength":64,"maxLength":64}},"definitions":{"patternProperties":{"type":"string"}},` +
+				`"dependentSchemas":{"pattern":{"type":"object"}},"required":["pattern"],` +
+				`"const":{"pattern":1},"enum":[{"pattern":1}],"default":{"patternProperties":1},"examples":[{"pattern":1}]}`,
+		},
+		"existing lengths": {
+			`{"type":"string","pattern":` + digest + `,"minLength":1,"maxLength":80}`,
+			`{"type":"string","minLength":1,"maxLength":80}`,
+		},
+		"other pattern":     {`{"type":"string","pattern":"^a+$"}`, `{"type":"string"}`},
+		"digest on integer": {`{"type":"integer","pattern":` + digest + `}`, `{"type":"integer"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			schema := decodeObject(t, []byte(test.schema))
+			changed, err := prepareT3Schema(schema)
+			if err != nil || !changed || !reflect.DeepEqual(schema, decodeObject(t, []byte(test.want))) {
+				got, _ := json.Marshal(schema)
+				t.Fatalf("changed=%v err=%v schema=%s", changed, err, got)
+			}
+		})
+	}
+}
+
+func TestPrepareT3SchemaVisitsEverySubschema(t *testing.T) {
+	const leaf, prepared = `{"pattern":"a"}`, `{}`
+	forms := map[string]string{}
+	for _, keyword := range []string{
+		"items", "additionalProperties", "contains", "propertyNames", "not", "if", "then", "else",
+		"unevaluatedItems", "unevaluatedProperties", "contentSchema",
+	} {
+		forms[keyword] = `%s`
+	}
+	for _, keyword := range []string{"properties", "$defs", "definitions", "dependentSchemas"} {
+		forms[keyword] = `{"name":%s}`
+	}
+	for _, keyword := range []string{"allOf", "anyOf", "oneOf", "prefixItems"} {
+		forms[keyword] = `[true,%s]`
+	}
+	for keyword, form := range forms {
+		schema := decodeObject(t, []byte(`{"`+keyword+`":`+fmt.Sprintf(form, leaf)+`}`))
+		changed, err := prepareT3Schema(schema)
+		want := decodeObject(t, []byte(`{"`+keyword+`":`+fmt.Sprintf(form, prepared)+`}`))
+		if err != nil || !changed || !reflect.DeepEqual(schema, want) {
+			t.Errorf("%s: changed=%v err=%v schema=%#v", keyword, changed, err, schema)
+		}
+		nested := decodeObject(t, []byte(`{"`+keyword+`":`+fmt.Sprintf(form, `{"patternProperties":{}}`)+`}`))
+		if _, err := prepareT3Schema(nested); err == nil {
+			t.Errorf("%s: patternProperties accepted", keyword)
+		}
+	}
+}
+
+func TestT3PassesAPatternFreeSchemaByPath(t *testing.T) {
+	var sent schemaSent
+	runner := &fakeRunner{responses: []adapters.Result{t3Completed(t, json.RawMessage(noOpJudgmentJSON()))}}
+	request := judgmentRequest(t.TempDir())
+	// The path takes precedence over an inline schema.
+	request.SchemaJSON = []byte(`{not json`)
+	runner.inspect = func(invocation adapters.Invocation) {
+		assertNothingStaged(t, filepath.Dir(request.OutputPath))
+		inspectSchema(&sent)(invocation)
+	}
+	if _, _, err := t3Fixture(runner).Judge(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	if sent.path != t3PlainSchema {
+		t.Fatalf("schema path = %q, want %q", sent.path, t3PlainSchema)
+	}
+}
+
+// sizedSchema returns a schema whose compact form is size bytes long.
+func sizedSchema(size int) string {
+	const empty = `{"title":""}`
+	return `{"title":"` + strings.Repeat("x", size-len(empty)) + `"}`
+}
+
+func TestT3RefusesASchemaItCannotSend(t *testing.T) {
+	for name, test := range map[string]struct{ schema, want string }{
+		"patternProperties":  {`{"type":"object","patternProperties":{"^a":{"type":"string"}}}`, "patternProperties"},
+		"non-string pattern": {`{"properties":{"a":{"pattern":5}}}`, "pattern must be a string"},
+		"array":              {`[]`, "JSON object"},
+		"null":               {`null`, "JSON object"},
+		"invalid JSON":       {`{not json`, "invalid JSON"},
+		"too large":          {sizedSchema(32001), "32000"},
+	} {
+		file := filepath.Join(t.TempDir(), "schema.json")
+		if err := os.WriteFile(file, []byte(test.schema), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for source, input := range map[string]struct {
+			path   string
+			inline []byte
+		}{"path": {file, nil}, "inline": {"", []byte(test.schema)}} {
+			t.Run(name+" by "+source, func(t *testing.T) {
+				runner := &fakeRunner{}
+				request := judgmentRequest(t.TempDir())
+				request.SchemaPath, request.SchemaJSON = input.path, input.inline
+				_, _, err := t3Fixture(runner).Judge(context.Background(), request)
+				if err == nil || !strings.Contains(err.Error(), test.want) || len(runner.calls) != 0 {
+					t.Fatalf("err=%v calls=%d", err, len(runner.calls))
+				}
+				assertNothingStaged(t, filepath.Dir(request.OutputPath))
+			})
+		}
+	}
+}
+
+// T3's limit is inclusive.
+func TestT3AcceptsASchemaAtTheSizeLimit(t *testing.T) {
+	runner := &fakeRunner{responses: []adapters.Result{t3Completed(t, json.RawMessage(noOpJudgmentJSON()))}}
+	request := judgmentRequest(t.TempDir())
+	request.SchemaPath, request.SchemaJSON = "", []byte(sizedSchema(32000))
+	if _, _, err := t3Fixture(runner).Judge(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Codex and Claude run without tools. A T3 thread may have to call a tool to
+// submit its result, so only the T3 prompts allow one.
+func TestT3ReviewPromptsAllowSubmittingTheOutput(t *testing.T) {
+	const forbidden = "Do not use tools or external state."
+	request := ReviewRequest{Contract: harnessContract(), ContractHash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+	golden, err := os.ReadFile(filepath.Join("testdata", "review-prompt.golden"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := reviewPrompt(request, []byte(`{"evidence":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shared != string(golden) {
+		t.Fatalf("review prompt changed:\n%s", shared)
+	}
+	inline, err := t3ReviewPrompt(request, []byte(`{"evidence":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := "Use tools only to submit the final JSON output if your harness requires an output tool, and use no other external state."
+	if want := strings.Replace(shared, forbidden, rule, 1); inline != want || !strings.Contains(inline, rule) {
+		t.Fatalf("t3 review prompt:\n%s", inline)
+	}
+	staged, err := reviewFilePrompt(request, t3DataFile{path: "/staged", digest: strings.Repeat("c", 64), size: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileRule := "Use tools only to read that file and to submit the final JSON output if your harness requires an output tool, and use no other external state."
+	if !strings.Contains(staged, fileRule) || strings.Contains(staged, forbidden) {
+		t.Fatalf("staged review prompt:\n%s", staged)
 	}
 }
