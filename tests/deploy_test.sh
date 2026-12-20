@@ -67,6 +67,12 @@ assert_contains "${SERVICE}" 'Environment=PATH=%h/.local/bin:/usr/local/go/bin:/
 assert_contains "${SERVICE}" 'Environment=CODEX_HOME=%h/.local/state/remontoire/codex'
 grep -Eq '^ReadWritePaths=.* %h/\.codex/auth\.json$' "${SERVICE}" || fail "${SERVICE} does not grant write access to only the Codex auth file"
 assert_contains "${SERVICE}" 'BindPaths=%h/.codex/auth.json:%h/.local/state/remontoire/codex/auth.json'
+for path in secrets statev2.sqlite statev2.sqlite-wal statev2.sqlite-shm; do
+  grep -Eq "^ReadWritePaths=.* -%h/\.t3/userdata/${path//./\\.} " "${SERVICE}" || fail "${SERVICE} is missing the optional write path for T3 ${path}"
+done
+if grep -Eq '^ReadWritePaths=(.*[[:space:]])?-?%h/\.t3(/userdata)?/?([[:space:]]|$)' "${SERVICE}"; then
+  fail "${SERVICE} grants write access to the whole T3 directory"
+fi
 assert_not_contains "${SERVICE}" 'BindReadOnlyPaths=%h/.codex/auth.json'
 [[ -x "${ROOT}/scripts/wait-network.sh" ]] || fail "missing executable network preflight"
 bash -n "${ROOT}/scripts/wait-network.sh"

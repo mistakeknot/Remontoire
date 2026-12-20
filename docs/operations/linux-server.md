@@ -94,8 +94,22 @@ Know these limits before selecting it (T3 CLI 0.1.17):
 - Interrupting Remontoire stops the waiting CLI, not the T3 thread. Stop the
   thread in T3.
 - Token usage and cost are not reported, so they stay unknown in the records.
-- It has not been run under the proposal unit's sandbox. `ProtectHome=read-only`
-  may block the T3 CLI. Run a separately approved canary before scheduling it.
+- A full `t3` cycle has not been verified under the proposal unit's sandbox. Run
+  a separately approved canary before scheduling it.
+
+A scheduled `t3` cycle runs under `ProtectHome=read-only`, so the service unit
+lists these optional entries in `ReadWritePaths`, under `~/.t3/userdata`:
+`secrets`, `statev2.sqlite`, `statev2.sqlite-wal` and `statev2.sqlite-shm`. The
+T3 CLI needs them to secure its secrets directory and to mint and revoke its
+ephemeral MCP client session. These grants cover the whole secrets directory and
+the whole database, not only the session, and they apply whichever backend is
+selected. The rest of `~/.t3/userdata` stays read-only, and the `-` prefix lets
+a host without T3 ignore the entries.
+
+SQLite cannot create a missing `-wal` or `-shm` file in the read-only directory,
+so the T3 server must already be running when the cycle starts. The entries
+cover the default base directory only. If `t3_base_dir` points elsewhere, add
+the matching paths in a systemd drop-in.
 
 ## Install Without Activation
 
@@ -141,8 +155,9 @@ Before the canary, `is-enabled` must report `disabled`, and no
 `remontoire.service` process should be active.
 
 The proposal unit waits up to five minutes for external DNS before creating a
-cycle. Its writable paths are limited to Intercore state, Beads state, and
-Remontoire's own state/cache. It cannot write source repositories or agent
+cycle. Its writable paths are limited to Intercore state, Beads state,
+Remontoire's own state/cache, the Codex auth file, and the T3 paths listed under
+[Native T3](#native-t3-t3). It cannot write source repositories or other agent
 configuration; approved experiment execution is a separate manual CLI action.
 
 ## Manual Canary
