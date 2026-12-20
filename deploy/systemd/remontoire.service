@@ -15,12 +15,16 @@ KillSignal=SIGTERM
 UMask=0077
 
 # Scheduled proposal cycles may write canonical state, cycle evidence, and the
-# single Codex token bundle needed to persist authentication refreshes.
+# single Codex token bundle needed to persist authentication refreshes. The t3
+# CLI also needs exactly the optional T3 paths below to secure its secrets
+# directory and to mint and revoke its ephemeral MCP client session in
+# statev2.sqlite; the rest of %h/.t3/userdata stays read-only. The "-" prefix
+# lets hosts without T3 ignore them.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%h/.clavain -%h/projects/.clavain -%h/projects/.beads %h/.beads %h/.local/state/remontoire %h/.local/state/remontoire/cycles %h/.codex/auth.json
+ReadWritePaths=%h/.clavain -%h/projects/.clavain -%h/projects/.beads %h/.beads %h/.local/state/remontoire %h/.local/state/remontoire/cycles -%h/.t3/userdata/secrets -%h/.t3/userdata/statev2.sqlite -%h/.t3/userdata/statev2.sqlite-wal -%h/.t3/userdata/statev2.sqlite-shm %h/.codex/auth.json
 BindPaths=%h/.codex/auth.json:%h/.local/state/remontoire/codex/auth.json
 RestrictSUIDSGID=true
 LockPersonality=true
