@@ -60,6 +60,9 @@ type Metadata struct {
 	domain.Usage
 	Transcript []byte `json:"-"`
 	Stderr     []byte `json:"-"`
+	// ThreadID names the t3 thread whose output was saved, so that the caller
+	// can archive it once the result is accepted.
+	ThreadID string `json:"-"`
 }
 
 type Backend interface {

@@ -83,7 +83,7 @@ func TestConfigAcceptsT3WithEveryField(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if judge, ok := application.Service.(*cyclepkg.Service).Judge.(*harness.T3); !ok || judge.Model != "claude-sonnet-5-5" || judge.Archive == nil {
+	if judge, ok := application.Service.(*cyclepkg.Service).Judge.(*harness.T3); !ok || judge.Model != "claude-sonnet-5-5" || application.Service.(*cyclepkg.Service).Archive == nil {
 		t.Fatalf("judge = %#v", application.Service.(*cyclepkg.Service).Judge)
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -59,8 +58,6 @@ type T3 struct {
 	// ProjectDir is the registered T3 project that review threads start in.
 	ProjectDir string
 	Runner     adapters.Runner
-	// Archive hides a thread once its result has been saved. nil keeps it.
-	Archive func(ctx context.Context, threadID string) error
 }
 
 func (t T3) Name() string { return "t3" }
@@ -355,24 +352,9 @@ func (t T3) dispatch(ctx context.Context, call t3Call, target any) (Metadata, er
 		if err := os.WriteFile(call.outputPath, payload, 0o600); err != nil {
 			return meta, fmt.Errorf("write output: %w", err)
 		}
-		t.archive(ctx, response.ThreadID, &meta)
+		meta.ThreadID = response.ThreadID
 	}
 	return meta, nil
-}
-
-// archive is best effort: the result is already saved, so a failure leaves the
-// thread in the list and only adds a note to the run's stderr.
-func (t T3) archive(ctx context.Context, threadID string, meta *Metadata) {
-	if t.Archive == nil || threadID == "" {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), t3ArchiveTimeout)
-	defer cancel()
-	if err := t.Archive(ctx, threadID); err != nil {
-		note := fmt.Sprintf("remontoire: thread %s was not archived: %s", threadID, errorText(err.Error(), maxErrorDetail))
-		meta.Stderr = append(meta.Stderr, "\n"+note+"\n"...)
-		log.Print(note)
-	}
 }
 
 // t3StageDir is where the files for one run are staged: beside the output

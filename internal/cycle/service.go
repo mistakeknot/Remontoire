@@ -112,6 +112,26 @@ type Service struct {
 	Store           FileStore
 	Now             func() time.Time
 	NewID           func(time.Time) (string, error)
+	// Archive hides a t3 thread once its result has been accepted and saved.
+	// nil keeps it.
+	Archive func(ctx context.Context, threadID string) error
+}
+
+// archiveTimeout bounds how long a finished cycle step waits to hide its thread.
+const archiveTimeout = 20 * time.Second
+
+// archiveThread is best effort: the result is already saved, so a failure only
+// leaves a note beside the cycle's artifacts.
+func (s *Service) archiveThread(ctx context.Context, cycleID, role, threadID string) {
+	if s.Archive == nil || threadID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, archiveTimeout)
+	defer cancel()
+	if err := s.Archive(ctx, threadID); err != nil {
+		note := fmt.Sprintf("remontoire: archive thread %s: %v\n", threadID, err)
+		_, _ = s.Store.WriteBytes(cycleID, role+"-archive-error", role+"-archive.stderr", []byte(note))
+	}
 }
 
 type Observation struct {
