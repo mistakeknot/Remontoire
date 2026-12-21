@@ -270,7 +270,7 @@ func TestFilteredJudgmentIsCanonicalAndReplayable(t *testing.T) {
 	if err := ValidateReplayJudgment(stored, observation); err != nil {
 		t.Fatalf("replay judgment: %v", err)
 	}
-	_, _, _, err = service.loadOrRunJudgment(context.Background(), &cycle, observation, nil)
+	_, _, _, err = service.loadOrRunJudgment(context.Background(), &cycle, observation, nil, new(string))
 	if err != nil || len(cycle.JudgmentRejections) != 1 || cycle.JudgmentRejectionAttempt != 1 {
 		t.Fatalf("reload error=%v rejections=%#v attempt=%d", err, cycle.JudgmentRejections, cycle.JudgmentRejectionAttempt)
 	}

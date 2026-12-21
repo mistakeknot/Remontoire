@@ -91,7 +91,8 @@ func (s *Service) continueObservation(ctx context.Context, cycle *domain.Cycle) 
 	if err != nil {
 		return *cycle, s.fail(ctx, cycle, err)
 	}
-	judgment, judgmentArtifact, judgmentTransport, err := s.loadOrRunJudgment(ctx, cycle, observation, observationJSON)
+	var judgmentThread string
+	judgment, judgmentArtifact, judgmentTransport, err := s.loadOrRunJudgment(ctx, cycle, observation, observationJSON, &judgmentThread)
 	cycle.JudgmentTransport = judgmentTransport
 	if err != nil {
 		return *cycle, s.fail(ctx, cycle, err)
@@ -117,6 +118,9 @@ func (s *Service) continueObservation(ctx context.Context, cycle *domain.Cycle) 
 	if err := s.persist(ctx, cycle); err != nil {
 		return *cycle, err
 	}
+	// The judgment is accepted and saved. Archive last, so that a slow archive
+	// cannot use up the time of the steps below.
+	defer s.archiveThread(ctx, cycle.ID, "judgment", judgmentThread)
 	if err := s.advanceOnce(ctx, cycle, "run:rank", "observe", "rank"); err != nil {
 		return *cycle, s.fail(ctx, cycle, err)
 	}
@@ -281,7 +285,9 @@ func (s *Service) validateStoredObservation(cycle domain.Cycle, observation Obse
 	return nil
 }
 
-func (s *Service) loadOrRunJudgment(ctx context.Context, cycle *domain.Cycle, observation Observation, observationJSON []byte) (domain.Judgment, domain.Artifact, string, error) {
+// loadOrRunJudgment sets accepted to the thread of the last judge run that
+// returned output. It names the accepted judgment only if err is nil.
+func (s *Service) loadOrRunJudgment(ctx context.Context, cycle *domain.Cycle, observation Observation, observationJSON []byte, accepted *string) (domain.Judgment, domain.Artifact, string, error) {
 	path, err := s.Store.Path(cycle.ID, "judgment.json")
 	if err != nil {
 		return domain.Judgment{}, domain.Artifact{}, "", err
@@ -327,6 +333,7 @@ func (s *Service) loadOrRunJudgment(ctx context.Context, cycle *domain.Cycle, ob
 		if err != nil {
 			return domain.Judgment{}, domain.Artifact{}, transport, fmt.Errorf("portfolio judgment: %w", err)
 		}
+		*accepted = metadata.ThreadID
 		if err := s.bindRawJudgmentAttempt(cycle, 1); err != nil {
 			return domain.Judgment{}, domain.Artifact{}, transport, err
 		}
@@ -378,6 +385,7 @@ func (s *Service) loadOrRunJudgment(ctx context.Context, cycle *domain.Cycle, ob
 				cycle.JudgmentRetry.Outcome, cycle.JudgmentRetry.Error = "backend_error", retryErr.Error()
 				return domain.Judgment{}, domain.Artifact{}, transport, fmt.Errorf("portfolio judgment corrective retry: %w", retryErr)
 			}
+			*accepted = metadata.ThreadID
 			if err := s.bindRawJudgmentAttempt(cycle, 2); err != nil {
 				cycle.JudgmentRetry.Outcome, cycle.JudgmentRetry.Error = "artifact_error", err.Error()
 				return domain.Judgment{}, domain.Artifact{}, transport, err

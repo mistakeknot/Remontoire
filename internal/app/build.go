@@ -57,6 +57,7 @@ func New(cfg Config) (*Application, error) {
 			LockTimeout: cfg.LockTimeout, DefaultMode: cfg.DefaultMode,
 		},
 		Kernel: intercore, Backlog: beads, Policy: ockham, Judge: judge,
+		Archive:   harness.T3Archiver{Binary: cfg.T3Binary, BaseDir: cfg.T3BaseDir, Runner: runner}.Archive,
 		Executors: executors, Reviewers: reviewers, Roadmap: roadmap, Worktrees: worktrees,
 		BenchmarkRunner: runner, Store: store,
 	}

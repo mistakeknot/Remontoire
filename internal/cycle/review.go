@@ -170,6 +170,8 @@ func (s *Service) Review(ctx context.Context, cycleID string) (cycle domain.Cycl
 	if err := s.persist(ctx, &cycle); err != nil {
 		return cycle, err
 	}
+	// The review is accepted and saved. A review loaded from disk names no thread.
+	defer s.archiveThread(ctx, cycle.ID, "review", metadata.ThreadID)
 	if err := s.advanceOnce(ctx, &cycle, "run:compound", "review", "compound"); err != nil {
 		return cycle, err
 	}

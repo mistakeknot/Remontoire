@@ -352,6 +352,7 @@ func (t T3) dispatch(ctx context.Context, call t3Call, target any) (Metadata, er
 		if err := os.WriteFile(call.outputPath, payload, 0o600); err != nil {
 			return meta, fmt.Errorf("write output: %w", err)
 		}
+		meta.ThreadID = response.ThreadID
 	}
 	return meta, nil
 }
