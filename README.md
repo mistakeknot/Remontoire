@@ -63,6 +63,11 @@ The default config is `~/.config/remontoire/config.json`. Set
 
 ## Autonomous Use
 
+With the `t3` backend, a judgment or review thread is archived once its result
+has been saved, so finished runs do not pile up in the T3 thread list. A thread
+that failed, did not finish or returned a rejected result stays listed. If the
+archive itself fails, the run still succeeds and logs why.
+
 The scheduled service is exception-driven. Agent harnesses should call only
 `remontoire attention --json` at session start. That read-only projection
 contains the latest canonical cycle plus ready beads labeled

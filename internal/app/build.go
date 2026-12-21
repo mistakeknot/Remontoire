@@ -29,6 +29,7 @@ func New(cfg Config) (*Application, error) {
 		Binary: cfg.T3Binary, Provider: cfg.T3Provider, Model: cfg.T3Model, BaseDir: cfg.T3BaseDir,
 		Options: append([]string(nil), cfg.T3Options...), ProjectDir: cfg.ProjectDir, Runner: runner,
 	}
+	t3.Archive = harness.T3Archiver{Binary: cfg.T3Binary, BaseDir: cfg.T3BaseDir, Runner: runner}.Archive
 	// T3 cannot execute in an isolated worktree, and it reviews only when the
 	// configuration selects and validates it.
 	executors := map[string]cycle.Executor{"codex": codex, "claude": claude}
