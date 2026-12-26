@@ -92,7 +92,7 @@ done
 TMP=$(mktemp -d)
 # Clean up under the caller's HOME: an rm that protects the home folder refuses to remove
 # ${TMP} while HOME points inside it, and a passing test would then exit 1.
-CALLER_HOME=${HOME}
+CALLER_HOME=${HOME-}
 trap 'HOME="${CALLER_HOME}" rm -rf "${TMP}"' EXIT
 export HOME="${TMP}/home"
 export XDG_CONFIG_HOME="${HOME}/.config"
